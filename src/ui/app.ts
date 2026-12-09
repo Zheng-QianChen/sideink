@@ -1,0 +1,2822 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps';
+import katex from 'katex';
+import { z } from 'zod';
+import { computeRevisions } from '../shared/diff-engine.js';
+import {
+  annotateRevisionBlocks,
+  applyCommentHighlights,
+  buildTrackChangesMarkdown,
+  renderAcademicMarkdown,
+  type BibEntryUI,
+  type ReviewCommentUI,
+  type RevisionHunkUI,
+} from './markdown-renderer.js';
+import {
+  LivePaperEditor,
+  extractTocFromText,
+  type LiveOverlayConfig,
+  type LiveTocHeading,
+} from './live-editor.js';
+import { getDict, resolveUiLanguage, type LangPref, type ResolvedLang } from './i18n.js';
+
+interface MarkdownFileItemUI {
+  path: string;
+  name: string;
+  relPath: string;
+  mtimeMs: number;
+  openComments: number;
+  hasPendingChanges: boolean;
+}
+
+interface HistoryItemUI {
+  id: string;
+  createdAt: string;
+  label: string;
+  length: number;
+}
+
+interface UiPrefsUI {
+  zoomPercent: number;
+  fontSerif: boolean;
+  markupTheme: 'word-red' | 'red-blue';
+  uiTheme?: 'auto' | 'light' | 'dark';
+  language?: LangPref;
+  latexCommentStyle?: 'percent' | 'todonotes';
+  defaultExportComments?: boolean;
+  defaultExportTrackChanges?: boolean;
+  aiResolveAfterEdit?: boolean;
+}
+
+interface DocumentPayload {
+  empty: boolean;
+  filePath: string | null;
+  fileName: string | null;
+  workspaceRoot: string;
+  mtimeMs?: number;
+  sidecarMtimeMs?: number;
+  content?: string;
+  baseline?: { content: string; updatedAt: string; label: string };
+  history?: HistoryItemUI[];
+  frontmatter?: Record<string, string>;
+  revisions?: RevisionHunkUI[];
+  comments?: ReviewCommentUI[];
+  bibliography?: Record<string, BibEntryUI>;
+  images?: Record<string, string>;
+  files: MarkdownFileItemUI[];
+  recentFiles: string[];
+  uiPrefs?: UiPrefsUI;
+}
+
+interface SaveLightResponse {
+  conflict: boolean;
+  currentMtimeMs?: number;
+  mtimeMs?: number;
+  sidecarMtimeMs?: number;
+  baseline?: { content: string; updatedAt: string; label: string };
+  revisions?: RevisionHunkUI[];
+  preservedPriorBaseline?: boolean;
+}
+
+type ViewMode = 'all' | 'final' | 'original';
+type EditorMode = 'live' | 'review' | 'source';
+type MarkupTheme = 'word-red' | 'red-blue';
+type RightTab = 'all' | 'comments' | 'revisions';
+type CommentCategory = ReviewCommentUI['category'];
+
+const CATEGORY_BADGES: Record<CommentCategory, string> = {
+  revision: 'amber',
+  polish: 'orange',
+  citation: 'blue',
+  question: 'purple',
+  praise: 'green',
+};
+
+function safeCategory(cat: string): CommentCategory {
+  return Object.prototype.hasOwnProperty.call(CATEGORY_BADGES, cat) ? (cat as CommentCategory) : 'revision';
+}
+
+function getCategoryMeta(cat: CommentCategory): { label: string; badge: string } {
+  return { label: t().catLabels[cat], badge: CATEGORY_BADGES[cat] };
+}
+
+interface BridgeBootstrapConfig {
+  token: string;
+  initialOpen?: { filePath?: string | null; workspaceRoot?: string; viewMode?: ViewMode } | null;
+}
+
+declare global {
+  interface Window {
+    __MD_REVIEW_BRIDGE__?: BridgeBootstrapConfig;
+  }
+}
+
+const bridgeConfig: BridgeBootstrapConfig | null =
+  typeof window !== 'undefined' && window.__MD_REVIEW_BRIDGE__?.token
+    ? window.__MD_REVIEW_BRIDGE__
+    : null;
+const isStandaloneBrowserMode = Boolean(bridgeConfig);
+
+const app = isStandaloneBrowserMode
+  ? null
+  : new App(
+      { name: 'MarkReview', version: '0.6.0' },
+      { availableDisplayModes: ['inline', 'fullscreen'] },
+      { autoResize: false },
+    );
+
+const state = {
+  doc: null as DocumentPayload | null,
+  loadedFilePath: null as string | null,
+  viewMode: 'all' as ViewMode,
+  editorMode: 'live' as EditorMode,
+  markupTheme: 'word-red' as MarkupTheme,
+  uiTheme: 'auto' as 'auto' | 'light' | 'dark',
+  hostTheme: null as 'light' | 'dark' | null,
+  languagePref: 'auto' as LangPref,
+  resolvedLang: resolveUiLanguage('auto') as ResolvedLang,
+  zoomPercent: 100,
+  prefsLoaded: false,
+  trackChanges: true,
+  autoSave: true,
+  rightTab: 'all' as RightTab,
+  showResolved: false,
+  fontSerif: true,
+  tocOpen: false,
+  reviewOpen: window.innerWidth >= 920,
+  activeCommentId: null as string | null,
+  activeRevId: null as string | null,
+  replyingCommentId: null as string | null,
+  editingCommentId: null as string | null,
+  selectedCommentIds: new Set<string>(),
+  anchoredCommentIds: new Set<string>(),
+  toc: [] as LiveTocHeading[],
+  draftContent: '' as string,
+  liveRevisions: [] as RevisionHunkUI[],
+  dirty: false,
+  saving: false,
+  pendingSave: false,
+  hunkBusy: false,
+  rejectAllArmed: false,
+  hasConflict: false,
+  isComposing: false,
+  canMessage: false,
+  canUpdateContext: false,
+  isAntigravityHost: false,
+  displayMode: 'inline' as 'inline' | 'fullscreen' | 'pip',
+  canFullscreen: false,
+  pendingSelection: null as {
+    quote: string;
+    prefix: string;
+    suffix: string;
+    headingContext: string;
+    lineHint: number;
+    rect: DOMRect;
+  } | null,
+  composerCategory: 'revision' as CommentCategory,
+  lastMtimeMs: 0,
+  lastSidecarMtimeMs: 0,
+  staleOnDisk: false,
+  loading: false,
+  loadSeq: 0,
+  lastRequestedOpenKey: '' as string,
+};
+
+let liveEditor: LivePaperEditor | null = null;
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+
+let toastTimer: number | null = null;
+let autoSaveTimer: number | null = null;
+let sidebarSyncTimer: number | null = null;
+let prefsSaveTimer: number | null = null;
+let pollIntervalId: number | null = null;
+let rejectConfirmTimer: number | null = null;
+let activeSavePromise: Promise<boolean> | null = null;
+let bridgeEventSource: EventSource | null = null;
+const inflightImageRequests = new Map<string, Promise<{ ok: boolean; dataUri?: string; reason?: string }>>();
+
+function t() {
+  return getDict(state.resolvedLang);
+}
+
+function applyEffectiveTheme() {
+  let resolved: 'light' | 'dark';
+  if (state.uiTheme === 'light' || state.uiTheme === 'dark') {
+    resolved = state.uiTheme;
+  } else if (state.hostTheme) {
+    resolved = state.hostTheme;
+  } else {
+    resolved = window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  document.documentElement.setAttribute('data-theme', resolved);
+  if (app && state.uiTheme === 'auto' && state.hostTheme) {
+    applyDocumentTheme(state.hostTheme);
+  }
+}
+
+function applyStaticI18n() {
+  const d = t();
+  document.documentElement.lang = state.resolvedLang;
+  const setTxt = (id: string, val: string) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = val;
+  };
+  document.querySelectorAll<HTMLButtonElement>('[data-editor-mode]').forEach((b) => {
+    const m = b.dataset.editorMode;
+    b.textContent = m === 'live' ? d.modeLive : m === 'review' ? d.modeReview : d.modeSource;
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-view-mode]').forEach((b) => {
+    const m = b.dataset.viewMode;
+    b.textContent = m === 'all' ? d.viewAll : m === 'final' ? d.viewFinal : d.viewOriginal;
+  });
+  setTxt('moreMenuLabel', d.optionsBtn);
+  setTxt('secDisplayTitle', d.secDisplay);
+  setTxt('langOptLabel', d.optLang);
+  setTxt('uiThemeOptLabel', d.optUiTheme);
+  setTxt('fontOptLabel', d.optSerif);
+  setTxt('markupOptLabel', d.optMarkupTheme);
+  setTxt('autoSaveOptLabel', d.optAutoSave);
+  setTxt('refreshOptLabel', d.optRefresh);
+  setTxt('secBaselineTitle', d.secBaseline);
+  setTxt('saveBaselineOptLabel', d.optSaveBaseline);
+  setTxt('secExportTitle', d.secExport);
+  setTxt('expDocxTcLabel', d.expDocxTrackComments);
+  setTxt('expDocxComLabel', d.expDocxComments);
+  setTxt('expDocxCleanLabel', d.expDocxClean);
+  setTxt('expTexInlineLabel', d.expTexInline);
+  setTxt('expTexTodoLabel', d.expTexTodo);
+  setTxt('expTexCleanLabel', d.expTexClean);
+  setTxt('conflictMsgText', d.conflictMsg);
+  setTxt('conflictForceSaveBtn', d.conflictOverwrite);
+  setTxt('conflictReloadBtn', d.conflictReload);
+  setTxt('tocTitleText', d.tocTitle);
+  setTxt('originalReadOnlyPill', d.readonlyPill);
+  setTxt('toolbarHint', d.toolbarHint);
+  setTxt('tabAllLabel', d.tabAllLabel);
+  setTxt('tabCommentsLabel', d.tabCommentsLabel);
+  setTxt('tabRevisionsLabel', d.tabRevisionsLabel);
+  setTxt('showResolvedLabel', d.showResolved);
+  setTxt('commentShortcutHintText', d.commentShortcutHint);
+  setTxt('openComposerLabel', d.addCommentPill);
+  setTxt('composerSidecarHintText', d.composerSidecarHint);
+  setTxt('composerCancelBtn', d.cancel);
+  setTxt('composerSubmitBtn', d.saveComment);
+  setTxt('revPopAcceptLabel', d.acceptHere);
+  setTxt('revPopRejectLabel', d.rejectHere);
+  setTxt('promptCopyModalTitle', d.copyModalTitle);
+  setTxt('promptCopySelectBtn', d.selectAll);
+  setTxt('promptCopyDoneBtn', d.close);
+  setTxt('openPathBtn', d.openBtn);
+  setTxt('fmtMathInlineLabel', d.toolbarMathInline);
+  setTxt('fmtCiteLabel', d.toolbarCite);
+  setTxt('fmtTableBtn', d.toolbarTable);
+  setTxt('fmtFootnoteBtn', d.toolbarFootnote);
+
+  document.querySelectorAll<HTMLButtonElement>('.cat-pill').forEach((p) => {
+    const cat = safeCategory(p.dataset.cat || 'revision');
+    const lbl = p.querySelector('.cat-lbl');
+    if (lbl) lbl.textContent = d.catLabels[cat];
+  });
+
+  const pathInp = document.getElementById('manualPathInput') as HTMLInputElement | null;
+  if (pathInp) pathInp.placeholder = d.pathPlaceholder;
+  const citeInp = document.getElementById('citeSearchInput') as HTMLInputElement | null;
+  if (citeInp) citeInp.placeholder = d.citeSearchPlaceholder;
+  const compInp = document.getElementById('composerInput') as HTMLTextAreaElement | null;
+  if (compInp) compInp.placeholder = d.composerPlaceholder;
+}
+
+function scheduleSaveUiPrefs() {
+  if (prefsSaveTimer) window.clearTimeout(prefsSaveTimer);
+  prefsSaveTimer = window.setTimeout(() => {
+    callTool('review_save_prefs', {
+      zoomPercent: state.zoomPercent,
+      fontSerif: state.fontSerif,
+      markupTheme: state.markupTheme,
+      uiTheme: state.uiTheme,
+      language: state.languagePref,
+    }).catch(() => {});
+  }, 350);
+}
+
+function applyZoom(nextPercent: number, options?: { persist?: boolean; toast?: boolean }) {
+  const clamped = Math.max(60, Math.min(200, Math.round(nextPercent)));
+  if (clamped === state.zoomPercent && !options?.toast) {
+    document.documentElement.style.setProperty('--paper-scale', String(clamped / 100));
+    ($('zoomSlider') as HTMLInputElement).value = String(clamped);
+    $('zoomResetBtn').textContent = `${clamped}%`;
+    return;
+  }
+
+  // Anchor reading position proportionally during zoom
+  const scroller = state.editorMode === 'review' ? $('paperScroll') : $('liveScroll');
+  const maxBefore = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
+  const ratio = scroller.scrollTop / maxBefore;
+
+  state.zoomPercent = clamped;
+  document.documentElement.style.setProperty('--paper-scale', String(clamped / 100));
+  ($('zoomSlider') as HTMLInputElement).value = String(clamped);
+  $('zoomResetBtn').textContent = `${clamped}%`;
+
+  window.requestAnimationFrame(() => {
+    liveEditor?.requestMeasure();
+    const maxAfter = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
+    if (scroller.scrollTop > 0) {
+      scroller.scrollTop = Math.round(ratio * maxAfter);
+    }
+  });
+
+  if (options?.persist !== false) scheduleSaveUiPrefs();
+  if (options?.toast) showToast(`页面缩放：${clamped}%`, 1000);
+}
+
+async function loadPaperImageOnDemand(rawSrc: string): Promise<{ ok: boolean; dataUri?: string; reason?: string }> {
+  const doc = state.doc;
+  if (!doc?.filePath) return { ok: false, reason: '未打开文档' };
+  const cached = doc.images?.[rawSrc];
+  if (cached) return { ok: true, dataUri: cached };
+
+  const key = `${doc.filePath}||${rawSrc}`;
+  const existing = inflightImageRequests.get(key);
+  if (existing) return existing;
+
+  const p = callTool<{ ok: boolean; dataUri?: string; reason?: string }>('review_load_image', {
+    filePath: doc.filePath,
+    imageSrc: rawSrc,
+    workspaceRoot: doc.workspaceRoot,
+  })
+    .then((res) => {
+      if (res.ok && res.dataUri && state.doc?.filePath === doc.filePath) {
+        if (!state.doc.images) state.doc.images = {};
+        state.doc.images[rawSrc] = res.dataUri;
+      }
+      return res;
+    })
+    .catch((err) => ({ ok: false, reason: err instanceof Error ? err.message : String(err) }))
+    .finally(() => {
+      inflightImageRequests.delete(key);
+    });
+
+  inflightImageRequests.set(key, p);
+  return p;
+}
+
+function hydratePendingImages(container: HTMLElement) {
+  const imgs = Array.from(container.querySelectorAll<HTMLImageElement>('img[data-pending-src]'));
+  for (const img of imgs) {
+    const rawSrc = img.dataset.pendingSrc;
+    if (!rawSrc) continue;
+    const widthHint = img.dataset.imgWidth || null;
+    const fig = img.closest('.mdr-figure');
+    const placeholder = fig?.querySelector('.mdr-figure-placeholder');
+
+    loadPaperImageOnDemand(rawSrc).then((res) => {
+      if (!img.isConnected) return;
+      if (res.ok && res.dataUri) {
+        img.src = res.dataUri;
+        img.removeAttribute('data-pending-src');
+        if (widthHint) {
+          const px = widthHint.match(/^(\d+(?:\.\d+)?)(?:px)?$/i);
+          if (px) {
+            img.style.setProperty('--img-natural-w', `${px[1]}px`);
+            img.classList.add('has-natural-w');
+          } else if (/^\d+(?:\.\d+)?%$/.test(widthHint)) {
+            img.style.width = widthHint;
+          }
+        } else {
+          const onImgLoad = () => {
+            if (img.naturalWidth > 0) {
+              img.style.setProperty('--img-natural-w', `${Math.min(img.naturalWidth, 680)}px`);
+              img.classList.add('has-natural-w');
+            }
+          };
+          if (img.complete && img.naturalWidth > 0) onImgLoad();
+          else img.addEventListener('load', onImgLoad, { once: true });
+        }
+        placeholder?.remove();
+        fig?.classList.remove('mdr-figure-loading');
+      } else if (placeholder) {
+        placeholder.classList.add('mdr-figure-error');
+        placeholder.textContent = `🖼 ${res.reason || `图片未找到：${rawSrc}`}`;
+      }
+    });
+  }
+}
+
+function showToast(msg: string, duration = 2600) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  if (toastTimer) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => el.classList.remove('show'), duration);
+}
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function formatTime(iso?: string): string {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    const now = Date.now();
+    const diffMin = Math.round((now - d.getTime()) / 60000);
+    if (diffMin < 1) return t().justNow;
+    if (diffMin < 60) return t().minAgo(diffMin);
+    if (diffMin < 1440) return t().hrAgo(Math.round(diffMin / 60));
+    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Clean academic word count: strips YAML frontmatter, LaTeX math commands, citations,
+ * and Markdown markers so STEM papers don't inflate English word counts.
+ */
+function countAcademicWords(text: string): { cjk: number; words: number; total: number } {
+  const body = text
+    .replace(/^---\n[\s\S]*?\n---\n?/, '')
+    .replace(/(```|~~~)[\s\S]*?\1/g, ' ')
+    .replace(/\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\begin\{[a-z*]+\}[\s\S]*?\\end\{[a-z*]+\}/g, ' ')
+    .replace(/\$[^\n$]+?\$|\\\([^\n]+?\\\)/g, ' ')
+    .replace(/\[(?:@[A-Za-z0-9_.:-]+(?:\s*;\s*)?)+\]/g, ' ')
+    .replace(/\\[A-Za-z]+/g, ' ');
+  const cjk = (body.match(/[\u4e00-\u9fff]/g) || []).length;
+  const words = (body.replace(/[\u4e00-\u9fff]/g, ' ').match(/[A-Za-z0-9]+/g) || []).length;
+  return { cjk, words, total: cjk + words };
+}
+
+function toFileUri(winOrPosixPath: string): string {
+  const normalized = winOrPosixPath.replace(/\\/g, '/');
+  if (/^[A-Za-z]:\//.test(normalized)) {
+    return 'file:///' + encodeURI(normalized);
+  }
+  return 'file://' + encodeURI(normalized);
+}
+
+async function callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
+  if (isStandaloneBrowserMode && bridgeConfig) {
+    const resp = await fetch('/api/tool', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-MD-Review-Token': bridgeConfig.token,
+      },
+      body: JSON.stringify({ name, arguments: args }),
+    });
+    const res = (await resp.json()) as {
+      isError?: boolean;
+      content?: Array<{ type: string; text?: string }>;
+      structuredContent?: Record<string, unknown>;
+    };
+    if (!resp.ok || res.isError) {
+      const errText = res.content?.map((c) => c.text || '').join(' ') || `Tool ${name} failed (${resp.status})`;
+      throw new Error(errText);
+    }
+    return (res.structuredContent || {}) as T;
+  }
+
+  if (!app) {
+    throw new Error('MCP App client is not initialized');
+  }
+  const res = await app.callServerTool({ name, arguments: args });
+  if (res.isError) {
+    const errText = res.content?.map((c) => ('text' in c ? c.text : '')).join(' ') || `Tool ${name} failed`;
+    throw new Error(errText);
+  }
+  return (res.structuredContent || {}) as T;
+}
+
+function getEffectiveContent(): string {
+  return state.dirty ? state.draftContent : (state.doc?.content ?? state.draftContent);
+}
+
+function getEffectiveRevisions(): RevisionHunkUI[] {
+  if (!state.doc || state.doc.empty) return [];
+  if (state.dirty) return state.liveRevisions;
+  return state.doc.revisions || [];
+}
+
+function buildOverlayConfig(): LiveOverlayConfig {
+  const doc = state.doc;
+  const isOriginal = state.viewMode === 'original';
+  const hadPriorRevisions = Boolean(doc?.baseline && doc.content !== undefined && doc.baseline.content !== doc.content);
+  return {
+    livePreview: state.editorMode === 'live',
+    trackChanges: state.trackChanges,
+    viewMode: state.viewMode,
+    baselineContent: doc?.baseline?.content ?? '',
+    hadPriorRevisions,
+    revisions: isOriginal ? [] : getEffectiveRevisions(),
+    comments: doc?.comments || [],
+    showResolved: state.showResolved,
+    activeCommentId: state.activeCommentId,
+    activeRevId: state.activeRevId,
+    bibliography: doc?.bibliography || {},
+    images: doc?.images || {},
+    loadImage: loadPaperImageOnDemand,
+    readOnly: isOriginal,
+  };
+}
+
+function renderActiveMathDock(math: { expr: string; displayMode: boolean } | null) {
+  const dock = $('mathPreviewDock');
+  const body = $('mathPreviewDockBody');
+  if (!math || !math.expr.trim() || state.editorMode !== 'live') {
+    dock.classList.remove('open');
+    return;
+  }
+  try {
+    body.innerHTML = katex.renderToString(math.expr.trim(), {
+      displayMode: math.displayMode,
+      throwOnError: false,
+      strict: 'ignore',
+      trust: false,
+    });
+    dock.classList.add('open');
+  } catch {
+    dock.classList.remove('open');
+  }
+}
+
+function ensureLiveEditorMounted() {
+  if (liveEditor) return liveEditor;
+  const host = $('liveEditorHost');
+  liveEditor = new LivePaperEditor(host, state.draftContent, buildOverlayConfig(), {
+    onDocChange: (newContent, revisions, isComposing) => {
+      if (state.viewMode === 'original') return;
+      $('revPopover').classList.remove('open');
+      state.draftContent = newContent;
+      state.liveRevisions = revisions;
+      state.dirty = newContent !== (state.doc?.content ?? '');
+      state.isComposing = isComposing;
+      if (!isComposing) {
+        scheduleSidebarSync();
+        scheduleAutoSave();
+      }
+    },
+    onCompositionEnd: (newContent, revisions) => {
+      if (state.viewMode === 'original') return;
+      state.isComposing = false;
+      state.draftContent = newContent;
+      state.liveRevisions = revisions;
+      state.dirty = newContent !== (state.doc?.content ?? '');
+      scheduleSidebarSync();
+      scheduleAutoSave();
+    },
+    onSelectionChange: (sel) => {
+      if (!sel) {
+        if (!$('composerPopover').classList.contains('open')) {
+          $('selectionPill').classList.remove('open');
+        }
+        return;
+      }
+      state.pendingSelection = sel;
+      const pill = $('selectionPill');
+      const { x, y } = clampPopoverPosition(sel.rect.left + sel.rect.width / 2 - 58, sel.rect.top - 38, 126, 34);
+      pill.style.left = `${x}px`;
+      pill.style.top = `${y}px`;
+      pill.classList.add('open');
+    },
+    onSaveShortcut: () => {
+      if (state.viewMode !== 'original') {
+        saveContentToDisk({ silent: false });
+      }
+    },
+    onCommentShortcut: () => {
+      if (state.pendingSelection) openCommentComposer();
+    },
+    onZoomShortcut: (dir) => {
+      if (dir === 'in') applyZoom(state.zoomPercent + 10, { toast: true });
+      else if (dir === 'out') applyZoom(state.zoomPercent - 10, { toast: true });
+      else applyZoom(100, { toast: true });
+    },
+    onTocChange: (toc) => {
+      state.toc = toc;
+      renderToc();
+    },
+    onAnchoredCommentsChange: (anchored) => {
+      state.anchoredCommentIds = anchored;
+      renderReviewSidebar();
+    },
+    onActiveMathChange: (math) => {
+      renderActiveMathDock(math);
+    },
+    onCommentClick: (commentId) => {
+      state.activeCommentId = commentId;
+      state.activeRevId = null;
+      // Open review drawer cleanly if collapsed so clicking a highlight ALWAYS reveals the comment!
+      if (!state.reviewOpen) {
+        state.reviewOpen = true;
+      }
+      if (state.rightTab === 'revisions') state.rightTab = 'comments';
+      renderHeaderState();
+      renderReviewSidebar();
+      scrollCardIntoView(commentId);
+      liveEditor?.updateOverlay(buildOverlayConfig());
+    },
+    onRevisionClick: (revId, rect) => {
+      state.activeRevId = revId;
+      state.activeCommentId = null;
+      liveEditor?.updateOverlay(buildOverlayConfig());
+      renderReviewSidebar();
+      const pop = $('revPopover');
+      pop.dataset.revId = revId;
+      const { x, y } = clampPopoverPosition(rect.left, rect.bottom + 6, 175, 36);
+      pop.style.left = `${x}px`;
+      pop.style.top = `${y}px`;
+      pop.classList.add('open');
+    },
+  });
+  return liveEditor;
+}
+
+function scheduleSidebarSync() {
+  if (sidebarSyncTimer) window.clearTimeout(sidebarSyncTimer);
+  sidebarSyncTimer = window.setTimeout(() => {
+    renderHeaderState();
+    renderReviewSidebar();
+    renderStatusBar();
+  }, 160);
+}
+
+function applyFullDocumentPayload(payload: DocumentPayload, isFileSwitch: boolean) {
+  // Preserve cached workspace file list and lazily-loaded images when lightweight mutations omit them!
+  if (!isFileSwitch && state.doc) {
+    if (!payload.files && state.doc.files) {
+      payload.files = state.doc.files;
+    }
+    if (state.doc.images) {
+      payload.images = { ...state.doc.images, ...(payload.images || {}) };
+    }
+  }
+  if (!payload.files) payload.files = [];
+  state.doc = payload;
+  state.loadedFilePath = payload.filePath;
+  state.lastMtimeMs = payload.mtimeMs || 0;
+  state.lastSidecarMtimeMs = payload.sidecarMtimeMs || 0;
+  state.staleOnDisk = false;
+  state.hasConflict = false;
+  $('conflictBar').classList.remove('open');
+
+  // Restore saved user preferences (language, appearance theme, zoom, serif, markup color) once on initial load
+  if (!state.prefsLoaded && payload.uiPrefs) {
+    state.prefsLoaded = true;
+    state.fontSerif = payload.uiPrefs.fontSerif;
+    state.markupTheme = payload.uiPrefs.markupTheme;
+    if (payload.uiPrefs.uiTheme) {
+      state.uiTheme = payload.uiPrefs.uiTheme;
+      applyEffectiveTheme();
+    }
+    if (payload.uiPrefs.language) {
+      state.languagePref = payload.uiPrefs.language;
+      state.resolvedLang = resolveUiLanguage(payload.uiPrefs.language);
+      applyStaticI18n();
+    }
+    applyZoom(payload.uiPrefs.zoomPercent, { persist: false });
+  }
+
+  state.draftContent = payload.content || '';
+  state.liveRevisions = payload.revisions || [];
+  state.dirty = false;
+  if (isFileSwitch) {
+    state.selectedCommentIds.clear();
+    state.activeCommentId = null;
+    state.activeRevId = null;
+  }
+}
+
+async function loadDocument(
+  filePath?: string,
+  workspaceRoot?: string,
+  options?: { preserveScroll?: boolean; skipIfDirty?: boolean },
+) {
+  const seq = ++state.loadSeq;
+  const prevPath = state.loadedFilePath;
+  const prevLiveScroll = $('liveScroll').scrollTop;
+  const prevPaperScroll = $('paperScroll').scrollTop;
+
+  state.loading = true;
+  renderHeaderState();
+  try {
+    const payload = await callTool<DocumentPayload>('review_load_document', {
+      ...(filePath ? { filePath } : {}),
+      ...(workspaceRoot ? { workspaceRoot } : {}),
+    });
+
+    // Discard stale out-of-order response or avoid clobbering edits typed while load was in flight!
+    if (seq !== state.loadSeq) return;
+    if (options?.skipIfDirty && state.dirty) {
+      state.staleOnDisk = true;
+      renderHeaderState();
+      return;
+    }
+
+    const isFileSwitch = Boolean(
+      payload.filePath &&
+        (!prevPath || payload.filePath.toLowerCase() !== prevPath.toLowerCase()),
+    );
+    applyFullDocumentPayload(payload, isFileSwitch);
+    closePopovers();
+    renderAll({ resetHistory: isFileSwitch, preserveSelection: !isFileSwitch });
+
+    if (options?.preserveScroll && !isFileSwitch) {
+      window.requestAnimationFrame(() => {
+        $('liveScroll').scrollTop = prevLiveScroll;
+        $('paperScroll').scrollTop = prevPaperScroll;
+      });
+    }
+  } catch (err) {
+    if (seq === state.loadSeq) {
+      showToast(`加载失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+    }
+  } finally {
+    if (seq === state.loadSeq) {
+      state.loading = false;
+      renderHeaderState();
+    }
+  }
+}
+
+/**
+ * Single-flight serialized save queue with real Promise chaining:
+ * - Callers awaiting `saveContentToDisk()` ALWAYS wait until all queued edits are persisted on disk!
+ * - Never triggers false mtime conflict from concurrent saves or drops trailing keystrokes before file switch/hunk ops.
+ */
+async function saveContentToDisk(options?: { force?: boolean; silent?: boolean }): Promise<boolean> {
+  const doc = state.doc;
+  if (!doc?.filePath || state.viewMode === 'original') return false;
+  if (autoSaveTimer) {
+    window.clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+  }
+
+  if (activeSavePromise) {
+    state.pendingSave = true;
+    await activeSavePromise;
+    if (state.dirty && !state.hasConflict && !state.isComposing && state.doc?.filePath === doc.filePath) {
+      return saveContentToDisk(options);
+    }
+    return !state.hasConflict;
+  }
+
+  const run = async (): Promise<boolean> => {
+    const contentToSave = state.draftContent;
+    const targetFile = doc.filePath!;
+    state.saving = true;
+    state.pendingSave = false;
+    renderHeaderState();
+
+    try {
+      const res = await callTool<SaveLightResponse>('review_save_document', {
+        filePath: targetFile,
+        content: contentToSave,
+        expectedMtimeMs: options?.force ? undefined : state.lastMtimeMs,
+        force: Boolean(options?.force),
+        trackChanges: state.trackChanges,
+      });
+
+      if (res.conflict) {
+        state.hasConflict = true;
+        $('conflictBar').classList.add('open');
+        showToast('检测到外部修改冲突，请选择覆盖或重载', 4000);
+        return false;
+      }
+
+      if (state.doc && state.doc.filePath === targetFile) {
+        state.doc.content = contentToSave;
+        if (res.baseline) state.doc.baseline = res.baseline;
+        if (res.revisions) state.doc.revisions = res.revisions;
+        if (res.mtimeMs) state.lastMtimeMs = res.mtimeMs;
+        if (res.sidecarMtimeMs) state.lastSidecarMtimeMs = res.sidecarMtimeMs;
+        state.hasConflict = false;
+        state.staleOnDisk = false;
+        $('conflictBar').classList.remove('open');
+
+        if (state.draftContent === contentToSave) {
+          state.dirty = false;
+          state.liveRevisions = res.revisions || [];
+        } else {
+          state.dirty = true;
+          state.pendingSave = true;
+          if (state.doc.baseline) {
+            state.liveRevisions = computeRevisions(state.doc.baseline.content, state.draftContent);
+          }
+        }
+
+        liveEditor?.updateOverlay(buildOverlayConfig());
+        renderHeaderState();
+        renderReviewSidebar();
+        renderStatusBar();
+      }
+
+      if (!options?.silent) {
+        if (res.preservedPriorBaseline) {
+          showToast('已保存（因存在未处理的待审修订，已保留原基线）', 3200);
+        } else {
+          showToast(state.trackChanges ? '已保存（Word 修订留痕已更新）' : '已保存');
+        }
+      }
+      return true;
+    } catch (err) {
+      showToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+      return false;
+    } finally {
+      state.saving = false;
+      activeSavePromise = null;
+      renderHeaderState();
+    }
+  };
+
+  activeSavePromise = run();
+  const ok = await activeSavePromise;
+
+  if (ok && state.pendingSave && state.dirty && !state.hasConflict && !state.isComposing && state.doc?.filePath === doc.filePath) {
+    state.pendingSave = false;
+    return saveContentToDisk({ silent: true });
+  }
+  return ok;
+}
+
+function scheduleAutoSave() {
+  if (!state.autoSave || state.hasConflict || state.viewMode === 'original') return;
+  if (autoSaveTimer) window.clearTimeout(autoSaveTimer);
+  autoSaveTimer = window.setTimeout(() => {
+    if (state.dirty && !state.isComposing) {
+      saveContentToDisk({ silent: true });
+    }
+  }, 850);
+}
+
+function renderHeaderState() {
+  const doc = state.doc;
+  const d = t();
+  $('fileNameLabel').textContent = state.loading
+    ? d.loading
+    : doc?.fileName || d.pickFileDefault;
+  $('dirtyDot').style.display = state.dirty && !state.loading ? 'inline-block' : 'none';
+
+  const openComments = doc?.comments?.filter((c) => c.status === 'open').length || 0;
+  const revisions = getEffectiveRevisions();
+  const revCount = revisions.length;
+
+  document.querySelectorAll<HTMLButtonElement>('[data-editor-mode]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.editorMode === state.editorMode);
+  });
+
+  const saveBtn = $('saveDocBtn') as HTMLButtonElement;
+  saveBtn.style.display = doc && !doc.empty ? 'inline-flex' : 'none';
+  saveBtn.disabled = state.saving || (!state.dirty && !state.hasConflict);
+  saveBtn.classList.toggle('dirty-save', state.dirty && !state.saving);
+  $('saveIconSynced').style.display = state.dirty ? 'none' : 'inline-block';
+  $('saveIconDirty').style.display = state.dirty ? 'inline-block' : 'none';
+
+  const tcBtn = $('trackChangesToggleBtn');
+  tcBtn.classList.toggle('track-on', state.trackChanges);
+  $('trackToggleLabel').textContent = state.trackChanges ? d.trackOn : d.trackOff;
+
+  $('langStateTag').textContent =
+    state.languagePref === 'auto' ? d.langAuto : state.languagePref === 'zh-CN' ? '中文' : 'EN';
+  $('uiThemeTag').textContent =
+    state.uiTheme === 'light' ? d.optUiThemeLight : state.uiTheme === 'dark' ? d.optUiThemeDark : d.optUiThemeAuto;
+  $('markupColorTag').textContent = state.markupTheme === 'word-red' ? d.optThemeRed : d.optThemeRedBlue;
+  $('fontStateTag').textContent = state.fontSerif ? d.optSerifOn : d.optSerifOff;
+  $('autoSaveTag').textContent = state.autoSave ? d.optOn : d.optOff;
+  document.documentElement.setAttribute('data-markup-theme', state.markupTheme);
+
+  document.querySelectorAll<HTMLButtonElement>('[data-view-mode]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.viewMode === state.viewMode);
+  });
+
+  $('originalReadOnlyPill').style.display = state.viewMode === 'original' ? 'inline-flex' : 'none';
+
+  // Reclaim ~210px in narrow panes (Cursor 649px / side pane) when there are 0 revisions!
+  const bulkBox = $('trackBulkActions');
+  if (revCount > 0 && !doc?.empty) {
+    bulkBox.style.display = 'inline-flex';
+    $('acceptAllLabel').textContent = d.acceptAll(revCount);
+  } else {
+    bulkBox.style.display = 'none';
+    if (state.rejectAllArmed) {
+      state.rejectAllArmed = false;
+      if (rejectConfirmTimer) window.clearTimeout(rejectConfirmTimer);
+    }
+  }
+
+  const rejBtn = $('rejectAllBtn');
+  rejBtn.classList.toggle('confirming', state.rejectAllArmed);
+  $('rejectAllLabel').textContent = state.rejectAllArmed ? d.confirmRejectAll : d.rejectAll;
+
+  const fsBtn = $('fullscreenToggleBtn');
+  fsBtn.style.display = state.canFullscreen ? 'inline-flex' : 'none';
+  $('fsEnterIcon').style.display = state.displayMode === 'fullscreen' ? 'none' : 'inline-block';
+  $('fsExitIcon').style.display = state.displayMode === 'fullscreen' ? 'inline-block' : 'none';
+
+  $('openSourceLabel').textContent = state.isAntigravityHost ? d.optOpenSource : d.optCopyPath;
+
+  const reviewToggle = $('toggleReviewBtn');
+  reviewToggle.classList.toggle('active', state.reviewOpen);
+  $('reviewCountBadge').textContent = String(openComments + revCount);
+
+  $('toggleTocBtn').classList.toggle('active', state.tocOpen);
+  syncDrawerBackdrop();
+
+  const sendBtn = $('sendToAiBtn') as HTMLButtonElement;
+  const attachBtn = $('attachCtxBtn') as HTMLButtonElement;
+  const copyBtn = $('copyPromptBtn') as HTMLButtonElement;
+  sendBtn.style.display = state.canMessage ? 'inline-flex' : 'none';
+  attachBtn.style.display = state.canUpdateContext ? 'inline-flex' : 'none';
+  copyBtn.style.display = !state.canMessage ? 'inline-flex' : 'none';
+
+  const chosenCount = state.selectedCommentIds.size > 0 ? state.selectedCommentIds.size : openComments;
+  sendBtn.disabled = !doc || doc.empty || chosenCount === 0;
+  attachBtn.disabled = !doc || doc.empty || chosenCount === 0;
+  copyBtn.disabled = !doc || doc.empty || chosenCount === 0;
+  $('sendToAiLabel').textContent = d.sendToAi(openComments, state.selectedCommentIds.size);
+  $('copyPromptLabel').textContent = d.copyNotes(openComments, state.selectedCommentIds.size);
+
+  $('refreshBtn').classList.toggle('is-current', state.staleOnDisk);
+}
+
+function syncDrawerBackdrop() {
+  const isNarrow = window.innerWidth <= 920;
+  $('drawerBackdrop').classList.toggle('open', isNarrow && (state.tocOpen || state.reviewOpen));
+}
+
+function renderFileMenu() {
+  const doc = state.doc;
+  const listEl = $('fileListContainer');
+  if (!doc) {
+    listEl.innerHTML = '<div class="empty-cards">暂无文件列表</div>';
+    return;
+  }
+
+  const parts: string[] = [];
+  if (doc.files && doc.files.length > 0) {
+    parts.push(`<div class="dropdown-section-title">工作区 Markdown (${doc.files.length})</div>`);
+    for (const f of doc.files) {
+      const isCur = doc.filePath && f.path.toLowerCase() === doc.filePath.toLowerCase();
+      const badges: string[] = [];
+      if (f.openComments > 0) badges.push(`<span class="badge amber">${f.openComments} 批注</span>`);
+      if (f.hasPendingChanges) badges.push(`<span class="badge red">有修订</span>`);
+      parts.push(`
+        <button class="dropdown-item ${isCur ? 'is-current' : ''}" data-open-file="${escapeHtml(f.path)}">
+          <div style="min-width:0;overflow:hidden;">
+            <div>${escapeHtml(f.name)}</div>
+            <div class="sub-path">${escapeHtml(f.relPath)}</div>
+          </div>
+          <div style="display:flex;gap:4px;flex-shrink:0;">${badges.join('')}</div>
+        </button>
+      `);
+    }
+  }
+
+  const extraRecent = (doc.recentFiles || []).filter(
+    (rf) => !doc.files.some((f) => f.path.toLowerCase() === rf.toLowerCase()),
+  );
+  if (extraRecent.length > 0) {
+    parts.push('<div class="dropdown-section-title">最近审阅</div>');
+    for (const rf of extraRecent.slice(0, 8)) {
+      const name = rf.split(/[\\/]/).pop() || rf;
+      parts.push(`
+        <button class="dropdown-item" data-open-file="${escapeHtml(rf)}">
+          <div style="min-width:0;overflow:hidden;">
+            <div>${escapeHtml(name)}</div>
+            <div class="sub-path">${escapeHtml(rf)}</div>
+          </div>
+        </button>
+      `);
+    }
+  }
+
+  listEl.innerHTML = parts.join('') || '<div class="empty-cards">当前目录下未找到 .md 文件，可在上方直接输入绝对路径打开。</div>';
+}
+
+function renderCiteMenu(filter = '') {
+  const bib = state.doc?.bibliography || {};
+  const q = filter.trim().toLowerCase();
+  const entries = Object.values(bib).filter(
+    (e) =>
+      !q ||
+      e.key.toLowerCase().includes(q) ||
+      e.author.toLowerCase().includes(q) ||
+      e.title.toLowerCase().includes(q) ||
+      e.year.includes(q),
+  );
+  const container = $('citeListContainer');
+  if (!entries.length) {
+    container.innerHTML = `<div style="padding:8px;font-size:11.5px;color:var(--text-faint);">${
+      q ? `按回车直接插入 [@${escapeHtml(filter.trim())}]` : '未检测到同目录 .bib 文件，可直接输入 citation key 回车插入。'
+    }</div>`;
+    return;
+  }
+  container.innerHTML = entries
+    .slice(0, 25)
+    .map(
+      (e) => `
+      <button class="dropdown-item" data-insert-cite="${escapeHtml(e.key)}">
+        <div style="min-width:0;overflow:hidden;">
+          <div><strong>${escapeHtml(e.shortAuthor)}</strong>${e.year ? ` (${escapeHtml(e.year)})` : ''} <span class="sub-path">@${escapeHtml(e.key)}</span></div>
+          <div class="sub-path">${escapeHtml(e.title || e.venue)}</div>
+        </div>
+      </button>
+    `,
+    )
+    .join('');
+}
+
+function renderBaselineMenu() {
+  const doc = state.doc;
+  const container = $('baselineHistoryList');
+  if (!doc || doc.empty || !doc.history || doc.history.length === 0) {
+    container.innerHTML = '<div style="padding:5px 8px;color:var(--text-faint);font-size:11px;">暂无历史基线快照</div>';
+    return;
+  }
+  container.innerHTML = doc.history
+    .map(
+      (h) => `
+      <button class="dropdown-item" data-restore-history="${escapeHtml(h.id)}">
+        <span>${escapeHtml(h.label)}</span>
+        <span class="sub-path">${formatTime(h.createdAt)}</span>
+      </button>
+    `,
+    )
+    .join('');
+}
+
+function parseFrontmatterClient(content: string): Record<string, string> {
+  const m = content.match(/^---\n([\s\S]*?)\n---\n?/);
+  if (!m || !/^[A-Za-z0-9_-]+\s*:/m.test(m[1])) return {};
+  const fm: Record<string, string> = {};
+  let currentKey = '';
+  for (const line of m[1].split('\n')) {
+    const kv = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
+    if (kv) {
+      currentKey = kv[1].trim().toLowerCase();
+      let val = kv[2].trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      fm[currentKey] = val;
+    } else if (currentKey && /^\s+/.test(line)) {
+      fm[currentKey] = (fm[currentKey] ? fm[currentKey] + ' ' : '') + line.trim().replace(/^-\s*/, '');
+    }
+  }
+  return fm;
+}
+
+function syncCenterView(options?: { resetHistory?: boolean; preserveSelection?: boolean }) {
+  const doc = state.doc;
+  const liveScroll = $('liveScroll');
+  const paperScroll = $('paperScroll');
+  const liveToolbar = $('liveToolbar');
+  const liveSheet = $('livePaperSheet');
+
+  if (!doc || doc.empty || doc.content === undefined) {
+    liveToolbar.style.display = 'none';
+    liveScroll.style.display = 'none';
+    paperScroll.style.display = 'block';
+    renderActiveMathDock(null);
+    const d = t();
+    paperScroll.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-logo">
+          <svg viewBox="0 0 128 128" width="54" height="54">
+            <defs>
+              <linearGradient id="empMrPaper" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#FFFFFF"/>
+                <stop offset="100%" stop-color="#F2EFE8"/>
+              </linearGradient>
+              <linearGradient id="empMrRed" x1="0%" y1="100%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#D91F3A"/>
+                <stop offset="100%" stop-color="#F43F5E"/>
+              </linearGradient>
+            </defs>
+            <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#empMrPaper)" stroke="#DDD8CE" stroke-width="2.5"/>
+            <path d="M32 92 V40 C32 35.5 37.5 33.5 41 37.5 L63 64.5" fill="none" stroke="#1E2430" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M95 58 V92" fill="none" stroke="#1E2430" stroke-width="13" stroke-linecap="round"/>
+            <path d="M63 64.5 L95 34.5" fill="none" stroke="url(#empMrRed)" stroke-width="13" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <h2>${escapeHtml(d.emptyTitle)}</h2>
+        <div class="empty-subtitle">${escapeHtml(d.emptySubtitle)}</div>
+        <div class="empty-features">
+          <span class="empty-feat-chip"><span class="cat-dot cat-dot-revision"></span>${escapeHtml(d.emptyFeatComment)}</span>
+          <span class="empty-feat-chip"><span class="cat-dot" style="background:#dc2626;"></span>${escapeHtml(d.emptyFeatTrack)}</span>
+          <span class="empty-feat-chip"><span class="cat-dot cat-dot-citation"></span>${escapeHtml(d.emptyFeatExport)}</span>
+        </div>
+        <p class="empty-desc">${d.emptyDesc}</p>
+        <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+          <button class="btn primary cta-btn" id="emptyPickBtn">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            <span>${escapeHtml(d.emptyPickBtn)}</span>
+          </button>
+        </div>
+      </div>
+    `;
+    const btn = document.getElementById('emptyPickBtn');
+    if (btn) btn.addEventListener('click', () => toggleDropdown('fileMenu'));
+    state.toc = [];
+    renderToc();
+    return;
+  }
+
+  if (state.editorMode === 'live' || state.editorMode === 'source') {
+    liveToolbar.style.display = 'flex';
+    liveScroll.style.display = 'block';
+    paperScroll.style.display = 'none';
+    liveSheet.classList.toggle('font-serif', state.fontSerif);
+    liveSheet.classList.toggle('mode-source', state.editorMode === 'source');
+    if (state.editorMode !== 'live') renderActiveMathDock(null);
+
+    const editor = ensureLiveEditorMounted();
+    const displayDoc =
+      state.viewMode === 'original' && doc.baseline
+        ? doc.baseline.content
+        : getEffectiveContent();
+    editor.setDocument(displayDoc, buildOverlayConfig(), options);
+    return;
+  }
+
+  liveToolbar.style.display = 'none';
+  liveScroll.style.display = 'none';
+  paperScroll.style.display = 'block';
+  renderActiveMathDock(null);
+  renderPureReviewPaper();
+}
+
+function renderPureReviewPaper() {
+  const doc = state.doc;
+  const scrollEl = $('paperScroll');
+  if (!doc || doc.empty || doc.content === undefined) return;
+  const prevScrollTop = scrollEl.scrollTop;
+
+  const currentMd = getEffectiveContent();
+  const revisions = getEffectiveRevisions();
+  let sourceMd = currentMd;
+  if (state.viewMode === 'original' && doc.baseline) {
+    sourceMd = doc.baseline.content;
+  } else if (state.viewMode === 'all' && revisions.length > 0) {
+    sourceMd = buildTrackChangesMarkdown(currentMd, revisions);
+  }
+
+  const { html } = renderAcademicMarkdown(sourceMd, doc.bibliography || {}, doc.images || {});
+  state.toc = extractTocFromText(state.viewMode === 'original' && doc.baseline ? doc.baseline.content : currentMd);
+  renderToc();
+
+  const fm = parseFrontmatterClient(state.viewMode === 'original' && doc.baseline ? doc.baseline.content : currentMd);
+  let headerHtml = '';
+  if (fm.title || fm.author || fm.abstract || fm.keywords) {
+    headerHtml = `<header class="paper-header">
+      ${fm.title ? `<h1 class="paper-title">${escapeHtml(fm.title)}</h1>` : ''}
+      ${fm.author || fm.date ? `<div class="paper-meta">${escapeHtml([fm.author, fm.date].filter(Boolean).join(' · '))}</div>` : ''}
+      ${fm.abstract ? `<div class="paper-abstract"><strong>Abstract.</strong> ${escapeHtml(fm.abstract)}</div>` : ''}
+      ${fm.keywords ? `<div class="paper-keywords"><strong>Keywords:</strong> ${escapeHtml(fm.keywords)}</div>` : ''}
+    </header>`;
+  }
+
+  scrollEl.innerHTML = `
+    <article class="paper-sheet ${state.fontSerif ? 'font-serif' : ''}" id="paperSheet">
+      ${headerHtml}
+      <div class="paper-body" id="paperBody">${html}</div>
+    </article>
+  `;
+
+  const paperBody = $('paperBody');
+  annotateRevisionBlocks(paperBody);
+  hydratePendingImages(paperBody);
+  state.anchoredCommentIds = applyCommentHighlights(
+    paperBody,
+    doc.comments || [],
+    state.showResolved,
+    state.activeCommentId,
+  );
+
+  if (state.activeRevId) {
+    paperBody
+      .querySelectorAll(`[data-rev-id="${CSS.escape(state.activeRevId)}"]`)
+      .forEach((el) => el.classList.add('is-active'));
+  }
+
+  scrollEl.scrollTop = prevScrollTop;
+}
+
+function renderToc() {
+  const pane = $('tocPane');
+  pane.classList.toggle('open', state.tocOpen);
+  const list = $('tocList');
+  if (!state.toc.length) {
+    list.innerHTML = `<div class="empty-cards">${escapeHtml(t().tocEmpty)}</div>`;
+    return;
+  }
+  list.innerHTML = state.toc
+    .map(
+      (h) => `
+      <button class="toc-item lvl-${Math.min(h.level, 4)}" data-jump-sec="${escapeHtml(h.id)}" data-jump-pos="${h.pos}" title="${escapeHtml(h.text)}">
+        ${escapeHtml(h.text)}
+      </button>
+    `,
+    )
+    .join('');
+}
+
+function renderReviewSidebar(options?: { force?: boolean }) {
+  const pane = $('reviewPane');
+  pane.classList.toggle('collapsed', !state.reviewOpen);
+  syncDrawerBackdrop();
+  const doc = state.doc;
+  const listEl = $('reviewList');
+
+  const comments = doc?.comments || [];
+  const revisions = getEffectiveRevisions();
+  const visibleComments = comments.filter((c) => state.showResolved || c.status === 'open');
+  const openCount = comments.filter((c) => c.status === 'open').length;
+
+  const d = t();
+  $('tabAllCount').textContent = String(visibleComments.length + revisions.length);
+  $('tabCommentsCount').textContent = String(openCount);
+  $('tabRevisionsCount').textContent = String(revisions.length);
+
+  document.querySelectorAll<HTMLButtonElement>('.review-tab').forEach((t) => {
+    t.classList.toggle('active', t.dataset.rightTab === state.rightTab);
+  });
+
+  // Preserve unsent reply / edit textarea drafts during background 5s polling or typing debounce!
+  if (!options?.force) {
+    const active = document.activeElement as HTMLElement | null;
+    if (active && listEl.contains(active) && (active.id.startsWith('replyInput_') || active.id.startsWith('editInput_'))) {
+      return;
+    }
+  }
+
+  if (!doc || doc.empty) {
+    listEl.innerHTML = `<div class="empty-cards">${escapeHtml(d.emptyCardsNoDoc)}</div>`;
+    return;
+  }
+
+  const cards: string[] = [];
+
+  const ICO_CHECK = '<svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+  const ICO_X = '<svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+  const ICO_REPLY = '<svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>';
+  const ICO_EDIT = '<svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
+  const ICO_TRASH = '<svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>';
+
+  if (state.rightTab === 'all' || state.rightTab === 'comments') {
+    visibleComments.forEach((c) => {
+      const safeCat = safeCategory(c.category);
+      const cat = getCategoryMeta(safeCat);
+      const isAct = state.activeCommentId === c.id;
+      const isAnchored = state.anchoredCommentIds.has(c.id);
+      const checked = state.selectedCommentIds.has(c.id);
+      const isEditing = state.editingCommentId === c.id;
+      const isReplying = state.replyingCommentId === c.id;
+      const isAiAuthor = /ai|claude|gpt|gemini|codex|antigravity|cursor|assistant/i.test(c.author || '');
+      const initial = (c.author || 'A').trim().slice(0, 1).toUpperCase();
+
+      const repliesHtml = c.replies.length
+        ? `<div class="card-replies">${c.replies
+            .map(
+              (r) => `
+              <div class="reply-item">
+                <div class="reply-meta"><span>${escapeHtml(r.author)}</span><span class="card-time">${formatTime(r.createdAt)}</span></div>
+                <div>${escapeHtml(r.body)}</div>
+              </div>
+            `,
+            )
+            .join('')}</div>`
+        : '';
+
+      const editBoxHtml = isEditing
+        ? `<div class="inline-reply-box" data-stop-card>
+            <textarea id="editInput_${escapeHtml(c.id)}">${escapeHtml(c.body)}</textarea>
+            <div style="display:flex;gap:5px;justify-content:flex-end;">
+              <button class="mini-btn" data-cancel-edit>${escapeHtml(d.cancel)}</button>
+              <button class="mini-btn accept" data-save-edit="${escapeHtml(c.id)}">${escapeHtml(d.btnSave)}</button>
+            </div>
+          </div>`
+        : `<div class="card-body">${escapeHtml(c.body)}</div>`;
+
+      const replyBoxHtml = isReplying
+        ? `<div class="inline-reply-box" data-stop-card>
+            <textarea id="replyInput_${escapeHtml(c.id)}" placeholder="${escapeHtml(d.replyPlaceholder)}"></textarea>
+            <div style="display:flex;gap:5px;justify-content:flex-end;">
+              <button class="mini-btn" data-cancel-reply>${escapeHtml(d.cancel)}</button>
+              <button class="mini-btn accept" data-submit-reply="${escapeHtml(c.id)}">${escapeHtml(d.btnReply)}</button>
+            </div>
+          </div>`
+        : '';
+
+      cards.push(`
+        <div class="review-card cat-${safeCat} ${c.status === 'resolved' ? 'is-resolved' : ''} ${isAct ? 'is-active' : ''}" data-comment-card="${escapeHtml(c.id)}">
+          <div class="card-head">
+            <input type="checkbox" data-select-comment="${escapeHtml(c.id)}" ${checked ? 'checked' : ''} />
+            <span class="author-avatar ${isAiAuthor ? 'is-ai' : ''}">${escapeHtml(initial)}</span>
+            <span class="card-author">${escapeHtml(c.author)}</span>
+            <span class="badge ${cat.badge}"><span class="cat-dot cat-dot-${safeCat}"></span>${escapeHtml(cat.label)}</span>
+            ${c.status === 'resolved' ? `<span class="badge green">${escapeHtml(d.badgeResolved)}</span>` : ''}
+            ${!isAnchored && c.status === 'open' ? `<span class="badge red" title="${escapeHtml(d.badgeOrphanTitle)}">${escapeHtml(d.badgeOrphan)}</span>` : ''}
+            <span class="card-time">${formatTime(c.createdAt)}</span>
+          </div>
+          <div class="card-quote">“${escapeHtml(c.quote)}”</div>
+          ${editBoxHtml}
+          ${repliesHtml}
+          ${replyBoxHtml}
+          <div class="card-actions" data-stop-card>
+            <button class="mini-btn" data-open-reply="${escapeHtml(c.id)}">${ICO_REPLY}<span>${escapeHtml(d.btnReply)}</span></button>
+            <button class="mini-btn" data-start-edit="${escapeHtml(c.id)}">${ICO_EDIT}<span>${escapeHtml(d.btnEdit)}</span></button>
+            <button class="mini-btn" data-toggle-resolve="${escapeHtml(c.id)}" data-next-status="${c.status === 'open' ? 'resolved' : 'open'}">
+              ${ICO_CHECK}<span>${escapeHtml(c.status === 'open' ? d.btnResolve : d.btnReopen)}</span>
+            </button>
+            <button class="mini-btn danger-ghost" data-delete-comment="${escapeHtml(c.id)}" title="${escapeHtml(d.btnDelete)}">${ICO_TRASH}</button>
+          </div>
+        </div>
+      `);
+    });
+  }
+
+  if (state.rightTab === 'all' || state.rightTab === 'revisions') {
+    revisions.forEach((h, idx) => {
+      const badgeCls = h.type === 'insert' ? 'blue' : h.type === 'delete' ? 'red' : 'purple';
+      const isAct = state.activeRevId === h.id;
+      cards.push(`
+        <div class="review-card rev-card ${h.type === 'delete' ? 'rev-delete' : ''} ${isAct ? 'is-active' : ''}" data-rev-card="${escapeHtml(h.id)}">
+          <div class="card-head">
+            <span class="badge ${badgeCls}">${escapeHtml(d.revBadge(idx + 1, h.type))}</span>
+            <span class="card-time">${escapeHtml(h.headingContext || `L${h.lineNumber}`)}</span>
+          </div>
+          <div class="rev-diff-preview">
+            ${h.previewOld ? `<div class="rev-diff-old"><span class="diff-sign">−</span><span class="diff-txt">${escapeHtml(h.previewOld)}</span></div>` : ''}
+            ${h.previewNew ? `<div class="rev-diff-new"><span class="diff-sign">+</span><span class="diff-txt">${escapeHtml(h.previewNew)}</span></div>` : ''}
+          </div>
+          <div class="card-actions">
+            <button class="mini-btn accept" data-accept-hunk="${escapeHtml(h.id)}">${ICO_CHECK}<span>${escapeHtml(d.btnAccept)}</span></button>
+            <button class="mini-btn reject" data-reject-hunk="${escapeHtml(h.id)}">${ICO_X}<span>${escapeHtml(d.btnReject)}</span></button>
+          </div>
+        </div>
+      `);
+    });
+  }
+
+  if (!cards.length) {
+    listEl.innerHTML = `
+      <div class="empty-cards">
+        ${state.rightTab === 'revisions' ? d.emptyCardsNoRev : d.emptyCardsNoComment}
+      </div>
+    `;
+  } else {
+    listEl.innerHTML = cards.join('');
+  }
+}
+
+function renderStatusBar() {
+  const doc = state.doc;
+  const d = t();
+  const dot = $('statusDot');
+  if (!doc || doc.empty) {
+    dot.className = 'status-dot synced';
+    $('statusLeft').textContent = d.statusReady;
+    $('statusRight').textContent = '';
+    return;
+  }
+  const counts = countAcademicWords(getEffectiveContent());
+  const openComments = (doc.comments || []).filter((c) => c.status === 'open').length;
+  const revCount = getEffectiveRevisions().length;
+  const saveLabel = state.saving ? d.statusSaving : state.dirty ? d.statusDirty : d.statusSynced;
+  dot.className = `status-dot ${state.saving ? 'saving' : state.dirty ? 'dirty' : 'synced'}`;
+  $('statusLeft').textContent = `${saveLabel} · ${d.statusWords(counts.total, counts.cjk, counts.words)} · ${d.statusComments(openComments)} · ${d.statusRevs(revCount)}`;
+  $('statusRight').textContent = doc.baseline ? d.statusBaseline(doc.baseline.label, formatTime(doc.baseline.updatedAt)) : '';
+}
+
+function renderAll(options?: { resetHistory?: boolean; preserveSelection?: boolean }) {
+  renderHeaderState();
+  renderFileMenu();
+  renderBaselineMenu();
+  renderCiteMenu();
+  syncCenterView(options);
+  renderReviewSidebar();
+  renderStatusBar();
+}
+
+function closeDropdowns(exceptId?: string) {
+  document.querySelectorAll('.dropdown-menu').forEach((m) => {
+    if (m.id !== exceptId) m.classList.remove('open');
+  });
+}
+
+function toggleDropdown(id: string) {
+  const el = $(id);
+  const willOpen = !el.classList.contains('open');
+  closeDropdowns(willOpen ? id : undefined);
+  el.classList.toggle('open', willOpen);
+}
+
+function closePopovers() {
+  $('selectionPill').classList.remove('open');
+  $('composerPopover').classList.remove('open');
+  $('revPopover').classList.remove('open');
+}
+
+function clampPopoverPosition(left: number, top: number, width: number, height: number) {
+  const pad = 10;
+  const x = Math.max(pad, Math.min(left, window.innerWidth - width - pad));
+  const y = Math.max(pad, Math.min(top, window.innerHeight - height - pad));
+  return { x, y };
+}
+
+function capturePureReviewSelection(): typeof state.pendingSelection {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+  const paperBody = document.getElementById('paperBody');
+  if (!paperBody) return null;
+
+  const range = sel.getRangeAt(0);
+  if (!paperBody.contains(range.commonAncestorContainer)) return null;
+
+  const quote = sel.toString().trim();
+  if (quote.length < 1) return null;
+
+  const parentEl =
+    range.startContainer.nodeType === Node.TEXT_NODE
+      ? range.startContainer.parentElement
+      : (range.startContainer as HTMLElement);
+  const block = parentEl?.closest('p, li, blockquote, td, th, h1, h2, h3, h4, h5, h6') || paperBody;
+  const blockText = block.textContent || '';
+  const idx = blockText.indexOf(quote);
+  const prefix = idx > 0 ? blockText.slice(Math.max(0, idx - 36), idx) : '';
+  const suffix = idx >= 0 ? blockText.slice(idx + quote.length, idx + quote.length + 36) : '';
+
+  let headingContext = '';
+  const allHeadings = Array.from(paperBody.querySelectorAll<HTMLElement>('.mdr-heading'));
+  const selRect = range.getBoundingClientRect();
+  for (const h of allHeadings) {
+    if (h.getBoundingClientRect().top <= selRect.top + 8) {
+      headingContext = h.textContent?.trim() || '';
+    } else {
+      break;
+    }
+  }
+
+  let lineHint = 0;
+  const content = getEffectiveContent();
+  if (content) {
+    const rawIdx = content.indexOf(quote.slice(0, 30));
+    if (rawIdx >= 0) lineHint = content.slice(0, rawIdx).split('\n').length;
+  }
+
+  return { quote, prefix, suffix, headingContext, lineHint, rect: selRect };
+}
+
+function openCommentComposer() {
+  const sel = state.pendingSelection;
+  if (!sel) return;
+  $('selectionPill').classList.remove('open');
+  const pop = $('composerPopover');
+  $('composerQuote').textContent = `“${sel.quote.slice(0, 120)}${sel.quote.length > 120 ? '…' : ''}”`;
+  const input = $('composerInput') as HTMLTextAreaElement;
+  input.value = '';
+  const { x, y } = clampPopoverPosition(sel.rect.left, sel.rect.bottom + 8, 315, 225);
+  pop.style.left = `${x}px`;
+  pop.style.top = `${y}px`;
+  pop.classList.add('open');
+  input.focus();
+}
+
+async function submitNewComment() {
+  const doc = state.doc;
+  const sel = state.pendingSelection;
+  const input = $('composerInput') as HTMLTextAreaElement;
+  const body = input.value.trim();
+  if (!doc?.filePath || !sel || !body) return;
+
+  try {
+    const res = await callTool<{ comment: ReviewCommentUI; comments: ReviewCommentUI[]; sidecarMtimeMs?: number }>(
+      'review_add_comment',
+      {
+        filePath: doc.filePath,
+        quote: sel.quote,
+        prefix: sel.prefix,
+        suffix: sel.suffix,
+        headingContext: sel.headingContext,
+        lineHint: sel.lineHint,
+        body,
+        category: state.composerCategory,
+        author: '作者',
+      },
+    );
+    doc.comments = res.comments;
+    if (res.sidecarMtimeMs) state.lastSidecarMtimeMs = res.sidecarMtimeMs;
+    state.activeCommentId = res.comment.id;
+    state.reviewOpen = true;
+    if (state.rightTab === 'revisions') state.rightTab = 'comments';
+    state.pendingSelection = null;
+    window.getSelection()?.removeAllRanges();
+    closePopovers();
+    renderAll({ preserveSelection: true });
+    scrollCardIntoView(res.comment.id);
+    showToast('已添加批注');
+  } catch (err) {
+    showToast(`保存批注失败：${err instanceof Error ? err.message : String(err)}`, 3500);
+  }
+}
+
+function scrollCardIntoView(commentId: string) {
+  const card = document.querySelector<HTMLElement>(`[data-comment-card="${CSS.escape(commentId)}"]`);
+  if (card) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function stepRevision(delta: number) {
+  const revs = getEffectiveRevisions();
+  if (!revs.length) return;
+  if (state.viewMode !== 'all') state.viewMode = 'all';
+  const curIdx = revs.findIndex((r) => r.id === state.activeRevId);
+  const nextIdx = curIdx === -1 ? (delta > 0 ? 0 : revs.length - 1) : (curIdx + delta + revs.length) % revs.length;
+  const target = revs[nextIdx];
+  state.activeRevId = target.id;
+  state.activeCommentId = null;
+  renderAll({ preserveSelection: true });
+  if (state.editorMode === 'review') {
+    document.querySelector<HTMLElement>(`#paperBody [data-rev-id="${CSS.escape(target.id)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  } else {
+    liveEditor?.scrollToRevision(target.id);
+  }
+  showToast(`修订 ${nextIdx + 1} / ${revs.length}`, 1200);
+}
+
+function buildAiFeedbackPrompt(): { text: string; count: number } | null {
+  const doc = state.doc;
+  if (!doc?.filePath || !doc.comments) return null;
+  const targetComments =
+    state.selectedCommentIds.size > 0
+      ? doc.comments.filter((c) => state.selectedCommentIds.has(c.id))
+      : doc.comments.filter((c) => c.status === 'open');
+  if (targetComments.length === 0) return null;
+
+  if (state.resolvedLang === 'en') {
+    const lines: string[] = [
+      `Please revise the paper file \`${doc.filePath}\` based on my ${targetComments.length} review comment(s) in MarkReview:`,
+      '',
+      'Guidelines:',
+      '1. Keep the source `.md` file 100% clean — do NOT inject raw comment markers into the Markdown.',
+      '2. Edit the `.md` file directly while preserving my locked Track Changes baseline so I can review and Accept/Reject each hunk in MarkReview.',
+      '3. Call `reply_review_comment` for each addressed comment explaining your edit briefly (MarkReview auto-syncs changes).',
+      '',
+      'Review Comments:',
+    ];
+    targetComments.forEach((c, idx) => {
+      const cat = getCategoryMeta(safeCategory(c.category)).label;
+      lines.push(`${idx + 1}. [${cat}] (ID: \`${c.id}\`, Section: ${c.headingContext || 'Body'}${c.lineHint ? `, ~line ${c.lineHint}` : ''})`);
+      lines.push(`   - Anchor quote: "${c.quote}"`);
+      lines.push(`   - Comment: ${c.body}`);
+      for (const r of c.replies) {
+        lines.push(`   - Prior reply (${r.author}): ${r.body}`);
+      }
+    });
+    return { text: lines.join('\n'), count: targetComments.length };
+  }
+
+  const lines: string[] = [
+    `请根据我在 MarkReview 中留下的 ${targetComments.length} 条审阅批注修改论文文件：\`${doc.filePath}\``,
+    '',
+    '修改要求：',
+    '1. 保持原 `.md` 文件干净，不要在正文里写入批注语法；',
+    '2. 直接修改原 `.md` 文件并保留我已锁定的 Track Changes 基线（以便我在 MarkReview 审阅器里逐条查看修订并接受/拒绝）；',
+    '3. 修改后调用 `reply_review_comment` 简要回复对应批注说明改动要点（审阅界面会自动同步更新）。',
+    '',
+    '批注清单：',
+  ];
+
+  targetComments.forEach((c, idx) => {
+    const cat = getCategoryMeta(safeCategory(c.category)).label;
+    lines.push(`${idx + 1}. [${cat}] (ID: \`${c.id}\`, 章节: ${c.headingContext || '正文'}${c.lineHint ? `, 约第 ${c.lineHint} 行` : ''})`);
+    lines.push(`   - 原文锚点：“${c.quote}”`);
+    lines.push(`   - 批注意见：${c.body}`);
+    for (const r of c.replies) {
+      lines.push(`   - 已有回复 (${r.author})：${r.body}`);
+    }
+  });
+
+  return { text: lines.join('\n'), count: targetComments.length };
+}
+
+async function ensureBaselineBeforeAiHandoff(): Promise<void> {
+  const doc = state.doc;
+  if (!doc?.filePath) return;
+  if (!doc.revisions || doc.revisions.length === 0) {
+    const bRes = await callTool<DocumentPayload>('review_save_baseline', {
+      filePath: doc.filePath,
+      label: '发送批注给 AI 前',
+      workspaceRoot: doc.workspaceRoot,
+    });
+    if (bRes.sidecarMtimeMs) state.lastSidecarMtimeMs = bRes.sidecarMtimeMs;
+    if (bRes.baseline) doc.baseline = bRes.baseline;
+  }
+}
+
+function showPromptCopyModal(text: string) {
+  const modal = $('promptCopyModal');
+  const ta = $('promptCopyText') as HTMLTextAreaElement;
+  ta.value = text;
+  modal.classList.add('open');
+  ta.focus();
+  ta.select();
+}
+
+async function copyTextWithModalFallback(text: string, successMsg: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      showToast(successMsg, 3200);
+      return true;
+    }
+  } catch {
+    // Sandboxed iframe blocked clipboard API -> fall back to selectable modal
+  }
+  showPromptCopyModal(text);
+  return false;
+}
+
+async function copyCommentsPromptForCli() {
+  const doc = state.doc;
+  if (!doc?.filePath) return;
+  if (state.dirty) {
+    const ok = await saveContentToDisk({ silent: true });
+    if (!ok) return;
+  }
+  const prompt = buildAiFeedbackPrompt();
+  if (!prompt) {
+    showToast('没有可复制的未解决批注');
+    return;
+  }
+  try {
+    await ensureBaselineBeforeAiHandoff();
+    await copyTextWithModalFallback(
+      prompt.text,
+      `已锁定基线并复制 ${prompt.count} 条批注指令，直接粘贴发给 AI 即可`,
+    );
+  } catch (err) {
+    showToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, 3500);
+  }
+}
+
+async function sendCommentsToAi() {
+  const doc = state.doc;
+  if (!doc?.filePath) return;
+  if (state.dirty) {
+    const ok = await saveContentToDisk({ silent: true });
+    if (!ok) return;
+  }
+  const prompt = buildAiFeedbackPrompt();
+  if (!prompt) {
+    showToast('没有可发送的未解决批注');
+    return;
+  }
+  if (!app) {
+    await copyCommentsPromptForCli();
+    return;
+  }
+
+  try {
+    await ensureBaselineBeforeAiHandoff();
+    const res = await app.sendMessage({
+      role: 'user',
+      content: [{ type: 'text', text: prompt.text }],
+    });
+    if (res && typeof res === 'object' && 'isError' in res && (res as { isError?: boolean }).isError) {
+      await copyTextWithModalFallback(
+        prompt.text,
+        '宿主拒绝直接发送消息，已改为复制到剪贴板，请直接粘贴给 AI',
+      );
+      return;
+    }
+    state.selectedCommentIds.clear();
+    renderHeaderState();
+    renderReviewSidebar({ force: true });
+    showToast(`已将 ${prompt.count} 条批注发送给 AI 修改`);
+  } catch {
+    await copyTextWithModalFallback(
+      prompt.text,
+      '直发失败，已自动复制批注指令到剪贴板，请直接粘贴发给 AI',
+    );
+  }
+}
+
+async function attachCommentsToContext() {
+  const prompt = buildAiFeedbackPrompt();
+  if (!prompt) {
+    showToast('没有可附加的批注');
+    return;
+  }
+  if (!app) {
+    await copyCommentsPromptForCli();
+    return;
+  }
+  try {
+    await app.updateModelContext({
+      content: [{ type: 'text', text: prompt.text }],
+    });
+    showToast(`已将 ${prompt.count} 条批注附加到你的下一条对话输入`);
+  } catch (err) {
+    showToast(`附加失败：${err instanceof Error ? err.message : String(err)}`, 3500);
+  }
+}
+
+async function exportPaper(
+  format: 'docx' | 'latex',
+  options: { includeComments: boolean; includeTrackChanges?: boolean; latexCommentStyle?: 'percent' | 'todonotes' },
+) {
+  const doc = state.doc;
+  if (!doc?.filePath) return;
+  if (state.dirty) {
+    const ok = await saveContentToDisk({ silent: true });
+    if (!ok) return;
+  }
+  closeDropdowns();
+  showToast(format === 'docx' ? 'Exporting Word (.docx)...' : 'Exporting LaTeX (.tex)...', 4000);
+  try {
+    const res = await callTool<{ outputPath: string; details: string }>('review_export', {
+      filePath: doc.filePath,
+      format,
+      includeComments: options.includeComments,
+      includeResolved: state.showResolved,
+      includeTrackChanges: Boolean(options.includeTrackChanges),
+      ...(options.latexCommentStyle ? { latexCommentStyle: options.latexCommentStyle } : {}),
+      workspaceRoot: doc.workspaceRoot,
+    });
+    showToast(res.details || `Exported: ${res.outputPath}`, 4500);
+  } catch (err) {
+    showToast(`Export failed: ${err instanceof Error ? err.message : String(err)}`, 5000);
+  }
+}
+
+async function checkExternalUpdates() {
+  const doc = state.doc;
+  if (!doc?.filePath || state.loading || state.saving) return;
+  try {
+    const res = await callTool<{ mtimeMs: number; sidecarMtimeMs: number }>('review_check_mtime', {
+      filePath: doc.filePath,
+    });
+    const mdChanged = Boolean(res.mtimeMs && Math.abs(res.mtimeMs - state.lastMtimeMs) > 50);
+    const scChanged = Boolean(res.sidecarMtimeMs && Math.abs(res.sidecarMtimeMs - state.lastSidecarMtimeMs) > 50);
+    if (!mdChanged && !scChanged) return;
+
+    if (state.dirty) {
+      if (mdChanged) {
+        state.staleOnDisk = true;
+        renderHeaderState();
+      }
+      return;
+    }
+
+    await loadDocument(doc.filePath, doc.workspaceRoot, { preserveScroll: true, skipIfDirty: true });
+    showToast('检测到外部更新，已静默同步（保留阅读位置）');
+  } catch {
+    // ignore transient poll errors
+  }
+}
+
+async function acceptHunkAction(hunkId: string) {
+  if (!state.doc?.filePath || state.hunkBusy) return;
+  state.hunkBusy = true;
+  try {
+    if (state.dirty) {
+      const ok = await saveContentToDisk({ silent: true });
+      if (!ok) return;
+    }
+    const prevScroll = $('liveScroll').scrollTop;
+    $('revPopover').classList.remove('open');
+    const payload = await callTool<DocumentPayload>('review_accept_hunk', {
+      filePath: state.doc.filePath,
+      hunkId,
+      workspaceRoot: state.doc.workspaceRoot,
+    });
+    if (state.dirty) {
+      if (payload.baseline && state.doc) state.doc.baseline = payload.baseline;
+      if (payload.mtimeMs) state.lastMtimeMs = payload.mtimeMs;
+      if (payload.sidecarMtimeMs) state.lastSidecarMtimeMs = payload.sidecarMtimeMs;
+      showToast('已接受该处修订（检测到同时输入，保留了你的新编辑）', 3000);
+      return;
+    }
+    applyFullDocumentPayload(payload, false);
+    state.activeRevId = null;
+    renderAll({ preserveSelection: true });
+    window.requestAnimationFrame(() => { $('liveScroll').scrollTop = prevScroll; });
+    showToast('已接受该处修订');
+  } catch (err) {
+    showToast(`接受修订失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+  } finally {
+    state.hunkBusy = false;
+  }
+}
+
+async function rejectHunkAction(hunkId: string) {
+  if (!state.doc?.filePath || state.hunkBusy) return;
+  state.hunkBusy = true;
+  try {
+    if (state.dirty) {
+      const ok = await saveContentToDisk({ silent: true });
+      if (!ok) return;
+    }
+    const prevScroll = $('liveScroll').scrollTop;
+    $('revPopover').classList.remove('open');
+    const payload = await callTool<DocumentPayload>('review_reject_hunk', {
+      filePath: state.doc.filePath,
+      hunkId,
+      workspaceRoot: state.doc.workspaceRoot,
+    });
+    if (state.dirty) {
+      if (payload.mtimeMs) state.lastMtimeMs = payload.mtimeMs;
+      state.staleOnDisk = true;
+      renderHeaderState();
+      showToast('修订已在磁盘还原，但编辑器有未保存新输入，请刷新确认', 3600);
+      return;
+    }
+    applyFullDocumentPayload(payload, false);
+    state.activeRevId = null;
+    renderAll({ preserveSelection: true });
+    window.requestAnimationFrame(() => { $('liveScroll').scrollTop = prevScroll; });
+    showToast('已拒绝并还原该处修订');
+  } catch (err) {
+    showToast(`拒绝修订失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+  } finally {
+    state.hunkBusy = false;
+  }
+}
+
+function flushEagerSave() {
+  if (state.dirty && !state.saving && !state.hasConflict && state.viewMode !== 'original') {
+    saveContentToDisk({ silent: true });
+  }
+}
+
+function wireEvents() {
+  // Eager persistence on visibility hide / blur (Antigravity does not guarantee teardown!)
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushEagerSave();
+  });
+  window.addEventListener('blur', flushEagerSave);
+
+  document.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey) {
+      const k = e.key.toLowerCase();
+      if (k === 's') {
+        if (state.doc && !state.doc.empty && state.viewMode !== 'original') {
+          e.preventDefault();
+          saveContentToDisk({ silent: false });
+        }
+      } else if (k === '=' || k === '+') {
+        e.preventDefault();
+        applyZoom(state.zoomPercent + 10, { toast: true });
+      } else if (k === '-') {
+        e.preventDefault();
+        applyZoom(state.zoomPercent - 10, { toast: true });
+      } else if (k === '0') {
+        e.preventDefault();
+        applyZoom(100, { toast: true });
+      }
+    }
+  });
+
+  // Ctrl/Cmd + Mouse Wheel proportional paper zoom
+  $('centerStage').addEventListener(
+    'wheel',
+    (e) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const step = e.deltaY < 0 ? 10 : -10;
+        applyZoom(state.zoomPercent + step);
+      }
+    },
+    { passive: false },
+  );
+
+  // Word-style Bottom-Right Zoom Bar controls
+  $('zoomOutBtn').addEventListener('click', () => applyZoom(state.zoomPercent - 10));
+  $('zoomInBtn').addEventListener('click', () => applyZoom(state.zoomPercent + 10));
+  $('zoomResetBtn').addEventListener('click', () => applyZoom(100, { toast: true }));
+  $('zoomSlider').addEventListener('input', (e) => {
+    applyZoom(Number((e.target as HTMLInputElement).value));
+  });
+
+  document.addEventListener('click', (e) => {
+    const target = e.target as HTMLElement;
+    if (!target.closest('.dropdown-menu') && !target.closest('[data-dropdown]') && !target.closest('#citePickerBtn')) {
+      closeDropdowns();
+    }
+    if (
+      !target.closest('#composerPopover') &&
+      !target.closest('#selectionPill') &&
+      !target.closest('#revPopover') &&
+      !target.closest('.tc-del') &&
+      !target.closest('.tc-ins')
+    ) {
+      $('revPopover').classList.remove('open');
+    }
+  });
+
+  document.querySelectorAll<HTMLElement>('[data-dropdown]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleDropdown(btn.dataset.dropdown!);
+    });
+  });
+
+  // Citation picker dropdown
+  $('citePickerBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (state.viewMode === 'original') {
+      showToast('原始稿模式为只读');
+      return;
+    }
+    toggleDropdown('citeMenu');
+    const inp = $('citeSearchInput') as HTMLInputElement;
+    inp.value = '';
+    renderCiteMenu('');
+    inp.focus();
+  });
+
+  $('citeSearchInput').addEventListener('input', (e) => {
+    renderCiteMenu((e.target as HTMLInputElement).value);
+  });
+  $('citeSearchInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const val = ($('citeSearchInput') as HTMLInputElement).value.trim().replace(/^@/, '');
+      closeDropdowns();
+      liveEditor?.insertAcademicSnippet('cite', val || undefined);
+    }
+  });
+  $('citeListContainer').addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-insert-cite]');
+    if (!btn) return;
+    closeDropdowns();
+    liveEditor?.insertAcademicSnippet('cite', btn.dataset.insertCite!);
+  });
+
+  // Editor Mode switcher
+  document.querySelectorAll<HTMLButtonElement>('[data-editor-mode]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const nextMode = btn.dataset.editorMode as EditorMode;
+      if (nextMode === state.editorMode) return;
+      if (state.dirty && nextMode === 'review') {
+        const ok = await saveContentToDisk({ silent: true });
+        if (!ok) return;
+      }
+      state.editorMode = nextMode;
+      renderAll({ preserveSelection: true });
+    });
+  });
+
+  $('saveDocBtn').addEventListener('click', () => saveContentToDisk({ silent: false }));
+
+  $('trackChangesToggleBtn').addEventListener('click', () => {
+    const pending = getEffectiveRevisions().length;
+    if (state.trackChanges && pending > 0) {
+      showToast(`当前有 ${pending} 处待审修订；先「全收」或锁定新基线后关闭修订才会纯净无痕`, 3400);
+    }
+    state.trackChanges = !state.trackChanges;
+    liveEditor?.updateOverlay(buildOverlayConfig());
+    renderHeaderState();
+  });
+
+  $('markupColorBtn').addEventListener('click', () => {
+    state.markupTheme = state.markupTheme === 'word-red' ? 'red-blue' : 'word-red';
+    renderHeaderState();
+    scheduleSaveUiPrefs();
+  });
+
+  $('autoSaveToggleBtn').addEventListener('click', () => {
+    state.autoSave = !state.autoSave;
+    renderHeaderState();
+    showToast(state.autoSave ? '已开启自动保存' : '已关闭自动保存（Ctrl+S 手动保存）');
+  });
+
+  // Prev / Next revision navigation
+  $('prevRevBtn').addEventListener('click', () => stepRevision(-1));
+  $('nextRevBtn').addEventListener('click', () => stepRevision(1));
+
+  // Conflict banner
+  $('conflictForceSaveBtn').addEventListener('click', () => saveContentToDisk({ force: true, silent: false }));
+  $('conflictReloadBtn').addEventListener('click', () => {
+    if (state.doc?.filePath) loadDocument(state.doc.filePath, state.doc.workspaceRoot, { preserveScroll: true });
+  });
+
+  // Formatting buttons
+  document.querySelectorAll<HTMLButtonElement>('[data-fmt]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (state.viewMode === 'original') {
+        showToast('原始稿模式为只读，请切换到「标记」或「最终」编辑');
+        return;
+      }
+      liveEditor?.insertAcademicSnippet(btn.dataset.fmt!);
+    });
+  });
+
+  // File picker menu (abort switch if save fails!)
+  $('fileListContainer').addEventListener('click', async (e) => {
+    const item = (e.target as HTMLElement).closest<HTMLElement>('[data-open-file]');
+    if (!item) return;
+    if (state.dirty) {
+      const ok = await saveContentToDisk({ silent: true });
+      if (!ok) return;
+    }
+    closeDropdowns();
+    loadDocument(item.dataset.openFile!, state.doc?.workspaceRoot);
+  });
+
+  $('openPathBtn').addEventListener('click', async () => {
+    const val = ($('manualPathInput') as HTMLInputElement).value.trim();
+    if (!val) return;
+    if (state.dirty) {
+      const ok = await saveContentToDisk({ silent: true });
+      if (!ok) return;
+    }
+    closeDropdowns();
+    loadDocument(val, state.doc?.workspaceRoot);
+  });
+
+  $('manualPathInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') $('openPathBtn').click();
+  });
+
+  $('toggleTocBtn').addEventListener('click', () => {
+    state.tocOpen = !state.tocOpen;
+    if (state.tocOpen && window.innerWidth <= 920) state.reviewOpen = false;
+    renderHeaderState();
+    renderToc();
+    renderReviewSidebar();
+    window.requestAnimationFrame(() => liveEditor?.requestMeasure());
+  });
+
+  $('closeTocPaneBtn').addEventListener('click', () => {
+    state.tocOpen = false;
+    renderHeaderState();
+    renderToc();
+    window.requestAnimationFrame(() => liveEditor?.requestMeasure());
+  });
+
+  $('toggleReviewBtn').addEventListener('click', () => {
+    state.reviewOpen = !state.reviewOpen;
+    if (state.reviewOpen && window.innerWidth <= 920) state.tocOpen = false;
+    renderHeaderState();
+    renderToc();
+    renderReviewSidebar();
+    window.requestAnimationFrame(() => liveEditor?.requestMeasure());
+  });
+
+  $('closeReviewPaneBtn').addEventListener('click', () => {
+    state.reviewOpen = false;
+    renderHeaderState();
+    renderReviewSidebar();
+    window.requestAnimationFrame(() => liveEditor?.requestMeasure());
+  });
+
+  $('drawerBackdrop').addEventListener('click', () => {
+    state.tocOpen = false;
+    state.reviewOpen = false;
+    renderHeaderState();
+    renderToc();
+    renderReviewSidebar();
+    window.requestAnimationFrame(() => liveEditor?.requestMeasure());
+  });
+
+  // Close detached floating popovers when scrolling
+  const hideFloatingOnScroll = () => {
+    $('selectionPill').classList.remove('open');
+    $('revPopover').classList.remove('open');
+  };
+  $('liveScroll').addEventListener('scroll', hideFloatingOnScroll, { passive: true });
+  $('paperScroll').addEventListener('scroll', hideFloatingOnScroll, { passive: true });
+
+  // Sync drawer backdrop on resize
+  window.addEventListener('resize', () => {
+    syncDrawerBackdrop();
+    liveEditor?.requestMeasure();
+  });
+
+  // Fullscreen / Inline toggle (Cursor & MCP Apps hosts supporting fullscreen!)
+  $('fullscreenToggleBtn').addEventListener('click', async () => {
+    if (!app || !state.canFullscreen) return;
+    const nextMode = state.displayMode === 'fullscreen' ? 'inline' : 'fullscreen';
+    try {
+      const res = await app.requestDisplayMode({ mode: nextMode });
+      if (res?.mode) {
+        state.displayMode = res.mode;
+        renderHeaderState();
+        window.requestAnimationFrame(() => liveEditor?.requestMeasure());
+      }
+    } catch {
+      showToast('当前宿主暂不支持切换全屏模式');
+    }
+  });
+
+  // Prompt Copy Fallback Modal controls
+  const closeCopyModal = () => $('promptCopyModal').classList.remove('open');
+  $('promptCopyCloseBtn').addEventListener('click', closeCopyModal);
+  $('promptCopyDoneBtn').addEventListener('click', closeCopyModal);
+  $('promptCopyModal').addEventListener('click', (e) => {
+    if (e.target === $('promptCopyModal')) closeCopyModal();
+  });
+  $('promptCopySelectBtn').addEventListener('click', () => {
+    const ta = $('promptCopyText') as HTMLTextAreaElement;
+    ta.focus();
+    ta.select();
+  });
+
+  $('langToggleBtn').addEventListener('click', () => {
+    const next: LangPref = state.resolvedLang === 'zh-CN' ? 'en' : 'zh-CN';
+    state.languagePref = next;
+    state.resolvedLang = next;
+    applyStaticI18n();
+    renderHeaderState();
+    renderToc();
+    renderReviewSidebar({ force: true });
+    renderStatusBar();
+    scheduleSaveUiPrefs();
+  });
+
+  $('uiThemeToggleBtn').addEventListener('click', () => {
+    state.uiTheme = state.uiTheme === 'auto' ? 'light' : state.uiTheme === 'light' ? 'dark' : 'auto';
+    applyEffectiveTheme();
+    renderHeaderState();
+    scheduleSaveUiPrefs();
+  });
+
+  $('fontToggleBtn').addEventListener('click', () => {
+    state.fontSerif = !state.fontSerif;
+    renderHeaderState();
+    $('livePaperSheet').classList.toggle('font-serif', state.fontSerif);
+    const sheet = document.getElementById('paperSheet');
+    if (sheet) sheet.classList.toggle('font-serif', state.fontSerif);
+    scheduleSaveUiPrefs();
+    window.requestAnimationFrame(() => liveEditor?.requestMeasure());
+  });
+
+  // Clicking empty white margin below the editor on the paper sheet focuses the end of the paper (like Word/Obsidian)
+  $('livePaperSheet').addEventListener('mousedown', (e) => {
+    if (!liveEditor) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('.cm-editor')) return;
+    const rect = liveEditor.view.contentDOM.getBoundingClientRect();
+    if (e.clientY >= rect.bottom) {
+      e.preventDefault();
+      const end = liveEditor.view.state.doc.length;
+      liveEditor.view.dispatch({ selection: { anchor: end } });
+      liveEditor.view.focus();
+    }
+  });
+
+  $('refreshBtn').addEventListener('click', () => {
+    closeDropdowns();
+    if (state.doc?.filePath) loadDocument(state.doc.filePath, state.doc.workspaceRoot, { preserveScroll: true });
+    else loadDocument();
+  });
+
+  $('openSourceBtn').addEventListener('click', async () => {
+    closeDropdowns();
+    if (!state.doc?.filePath) return;
+    if (!state.isAntigravityHost || !app) {
+      await copyTextWithModalFallback(state.doc.filePath, `已复制路径：${state.doc.filePath}`);
+      return;
+    }
+    try {
+      await app.request(
+        {
+          method: 'com.google.antigravity/toggle-aux-pane',
+          params: { tabType: 'fileView', uri: toFileUri(state.doc.filePath) },
+        },
+        z.object({ isError: z.boolean().optional() }).passthrough(),
+      );
+    } catch {
+      await copyTextWithModalFallback(state.doc.filePath, `已复制路径：${state.doc.filePath}`);
+    }
+  });
+
+  // View Mode Segmented Control
+  document.querySelectorAll<HTMLButtonElement>('[data-view-mode]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const nextView = btn.dataset.viewMode as ViewMode;
+      if (nextView === state.viewMode) return;
+      if (state.dirty && nextView === 'original') {
+        const ok = await saveContentToDisk({ silent: true });
+        if (!ok) return;
+      }
+      state.viewMode = nextView;
+      renderAll({ preserveSelection: true });
+    });
+  });
+
+  // Bulk Accept / Reject (two-click confirm on Reject All + automatic pre-reject backup!)
+  $('acceptAllBtn').addEventListener('click', async () => {
+    if (!state.doc?.filePath || state.hunkBusy) return;
+    state.hunkBusy = true;
+    try {
+      if (state.dirty) {
+        const ok = await saveContentToDisk({ silent: true });
+        if (!ok) return;
+      }
+      const payload = await callTool<DocumentPayload>('review_accept_all', {
+        filePath: state.doc.filePath,
+        workspaceRoot: state.doc.workspaceRoot,
+      });
+      if (state.dirty) return;
+      applyFullDocumentPayload(payload, false);
+      state.activeRevId = null;
+      closePopovers();
+      renderAll({ preserveSelection: true });
+      showToast('已全部接受修订并更新基线');
+    } catch (err) {
+      showToast(`全部接受失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+    } finally {
+      state.hunkBusy = false;
+    }
+  });
+
+  $('rejectAllBtn').addEventListener('click', async () => {
+    if (!state.doc?.filePath || state.hunkBusy) return;
+    if (!state.rejectAllArmed) {
+      state.rejectAllArmed = true;
+      renderHeaderState();
+      showToast('再次点击「⚠ 确认全拒」以还原全部修改（旧稿会自动备份到历史基线）', 4000);
+      if (rejectConfirmTimer) window.clearTimeout(rejectConfirmTimer);
+      rejectConfirmTimer = window.setTimeout(() => {
+        state.rejectAllArmed = false;
+        renderHeaderState();
+      }, 4000);
+      return;
+    }
+    state.rejectAllArmed = false;
+    if (rejectConfirmTimer) window.clearTimeout(rejectConfirmTimer);
+    state.hunkBusy = true;
+    try {
+      const payload = await callTool<DocumentPayload>('review_reject_all', {
+        filePath: state.doc.filePath,
+        workspaceRoot: state.doc.workspaceRoot,
+      });
+      applyFullDocumentPayload(payload, false);
+      state.activeRevId = null;
+      closePopovers();
+      renderAll({ preserveSelection: true });
+      showToast('已全部拒绝修订并还原至基线（原改动已自动备份至「选项 → 修订基线快照」）', 3800);
+    } catch (err) {
+      showToast(`全部拒绝失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+    } finally {
+      state.hunkBusy = false;
+      renderHeaderState();
+    }
+  });
+
+  $('saveBaselineNowBtn').addEventListener('click', async () => {
+    if (!state.doc?.filePath) return;
+    try {
+      if (state.dirty) {
+        const ok = await saveContentToDisk({ silent: true });
+        if (!ok) return;
+      }
+      closeDropdowns();
+      const payload = await callTool<DocumentPayload>('review_save_baseline', {
+        filePath: state.doc.filePath,
+        label: '手动锁定基线',
+        workspaceRoot: state.doc.workspaceRoot,
+      });
+      if (state.dirty) return;
+      applyFullDocumentPayload(payload, false);
+      renderAll({ preserveSelection: true });
+      showToast('已将当前文档保存为新的修订基线');
+    } catch (err) {
+      showToast(`锁定基线失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+    }
+  });
+
+  $('baselineHistoryList').addEventListener('click', async (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-restore-history]');
+    if (!btn || !state.doc?.filePath) return;
+    try {
+      if (state.dirty) {
+        const ok = await saveContentToDisk({ silent: true });
+        if (!ok) return;
+      }
+      closeDropdowns();
+      const payload = await callTool<DocumentPayload>('review_restore_history', {
+        filePath: state.doc.filePath,
+        historyId: btn.dataset.restoreHistory!,
+        workspaceRoot: state.doc.workspaceRoot,
+      });
+      if (state.dirty) return;
+      applyFullDocumentPayload(payload, false);
+      state.viewMode = 'all';
+      renderAll({ preserveSelection: true });
+      showToast('已切换至历史基线进行修订对比');
+    } catch (err) {
+      showToast(`切换基线失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+    }
+  });
+
+  $('exportDocxTrackCommentsBtn').addEventListener('click', () =>
+    exportPaper('docx', { includeComments: true, includeTrackChanges: true }),
+  );
+  $('exportDocxCommentsBtn').addEventListener('click', () =>
+    exportPaper('docx', { includeComments: true, includeTrackChanges: false }),
+  );
+  $('exportDocxCleanBtn').addEventListener('click', () =>
+    exportPaper('docx', { includeComments: false, includeTrackChanges: false }),
+  );
+  $('exportLatexBtn').addEventListener('click', () =>
+    exportPaper('latex', { includeComments: true, latexCommentStyle: 'percent' }),
+  );
+  $('exportLatexTodoBtn').addEventListener('click', () =>
+    exportPaper('latex', { includeComments: true, latexCommentStyle: 'todonotes' }),
+  );
+  $('exportLatexCleanBtn').addEventListener('click', () =>
+    exportPaper('latex', { includeComments: false }),
+  );
+
+  $('sendToAiBtn').addEventListener('click', sendCommentsToAi);
+  $('attachCtxBtn').addEventListener('click', attachCommentsToContext);
+  $('copyPromptBtn').addEventListener('click', copyCommentsPromptForCli);
+
+  $('tocList').addEventListener('click', (e) => {
+    const item = (e.target as HTMLElement).closest<HTMLElement>('[data-jump-sec]');
+    if (!item) return;
+    if (state.editorMode === 'live' || state.editorMode === 'source') {
+      const pos = Number(item.dataset.jumpPos || 0);
+      liveEditor?.scrollToPos(pos, false);
+    } else {
+      const sec = document.getElementById(item.dataset.jumpSec!);
+      if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  });
+
+  // Pure Review Mode selection & click handlers
+  $('paperScroll').addEventListener('mouseup', () => {
+    window.setTimeout(() => {
+      const sel = capturePureReviewSelection();
+      if (!sel) {
+        if (!$('composerPopover').classList.contains('open')) {
+          $('selectionPill').classList.remove('open');
+        }
+        return;
+      }
+      state.pendingSelection = sel;
+      const pill = $('selectionPill');
+      const { x, y } = clampPopoverPosition(sel.rect.left + sel.rect.width / 2 - 58, sel.rect.top - 38, 126, 34);
+      pill.style.left = `${x}px`;
+      pill.style.top = `${y}px`;
+      pill.classList.add('open');
+    }, 10);
+  });
+
+  $('paperScroll').addEventListener('click', (e) => {
+    const target = e.target as HTMLElement;
+    const mark = target.closest<HTMLElement>('mark.mdr-hl');
+    if (mark && mark.dataset.commentId) {
+      state.activeCommentId = mark.dataset.commentId;
+      state.activeRevId = null;
+      if (!state.reviewOpen) state.reviewOpen = true;
+      if (state.rightTab === 'revisions') state.rightTab = 'comments';
+      renderHeaderState();
+      renderReviewSidebar();
+      scrollCardIntoView(mark.dataset.commentId);
+      document.querySelectorAll('#paperBody mark.mdr-hl.is-active').forEach((el) => el.classList.remove('is-active'));
+      document
+        .querySelectorAll(`#paperBody mark.mdr-hl[data-comment-id="${CSS.escape(mark.dataset.commentId)}"]`)
+        .forEach((el) => el.classList.add('is-active'));
+      return;
+    }
+    const revEl = target.closest<HTMLElement>('.tc-del, .tc-ins');
+    if (revEl && revEl.dataset.revId) {
+      e.stopPropagation();
+      const revId = revEl.dataset.revId;
+      state.activeRevId = revId;
+      state.activeCommentId = null;
+      renderPureReviewPaper();
+      renderReviewSidebar();
+      const rect = revEl.getBoundingClientRect();
+      const pop = $('revPopover');
+      pop.dataset.revId = revId;
+      const { x, y } = clampPopoverPosition(rect.left, rect.bottom + 6, 175, 36);
+      pop.style.left = `${x}px`;
+      pop.style.top = `${y}px`;
+      pop.classList.add('open');
+    }
+  });
+
+  $('openComposerBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    openCommentComposer();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('.cat-pill').forEach((p) => {
+    p.addEventListener('click', () => {
+      state.composerCategory = safeCategory(p.dataset.cat || 'revision');
+      document.querySelectorAll('.cat-pill').forEach((x) => x.classList.remove('active'));
+      p.classList.add('active');
+    });
+  });
+
+  $('composerCancelBtn').addEventListener('click', closePopovers);
+  $('composerSubmitBtn').addEventListener('click', submitNewComment);
+  $('composerInput').addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      submitNewComment();
+    } else if (e.key === 'Escape') {
+      closePopovers();
+    }
+  });
+
+  $('revPopAccept').addEventListener('click', () => {
+    const revId = $('revPopover').dataset.revId;
+    if (revId) acceptHunkAction(revId);
+  });
+  $('revPopReject').addEventListener('click', () => {
+    const revId = $('revPopover').dataset.revId;
+    if (revId) rejectHunkAction(revId);
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('.review-tab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      state.rightTab = tab.dataset.rightTab as RightTab;
+      renderReviewSidebar();
+    });
+  });
+
+  $('showResolvedToggle').addEventListener('change', (e) => {
+    state.showResolved = (e.target as HTMLInputElement).checked;
+    syncCenterView({ preserveSelection: true });
+    renderReviewSidebar();
+  });
+
+  // Right Review Sidebar Card Actions (ALL comment mutations update lastSidecarMtimeMs!)
+  $('reviewList').addEventListener('click', async (e) => {
+    const target = e.target as HTMLElement;
+    const doc = state.doc;
+    if (!doc?.filePath) return;
+
+    if (target.matches('input[data-select-comment]')) {
+      e.stopPropagation();
+      const cid = target.getAttribute('data-select-comment')!;
+      if ((target as HTMLInputElement).checked) state.selectedCommentIds.add(cid);
+      else state.selectedCommentIds.delete(cid);
+      renderHeaderState();
+      return;
+    }
+
+    const accBtn = target.closest<HTMLElement>('[data-accept-hunk]');
+    if (accBtn) {
+      e.stopPropagation();
+      await acceptHunkAction(accBtn.dataset.acceptHunk!);
+      return;
+    }
+
+    const rejBtn = target.closest<HTMLElement>('[data-reject-hunk]');
+    if (rejBtn) {
+      e.stopPropagation();
+      await rejectHunkAction(rejBtn.dataset.rejectHunk!);
+      return;
+    }
+
+    const replyOpen = target.closest<HTMLElement>('[data-open-reply]');
+    if (replyOpen) {
+      e.stopPropagation();
+      state.replyingCommentId = replyOpen.dataset.openReply!;
+      state.editingCommentId = null;
+      renderReviewSidebar();
+      document.getElementById(`replyInput_${state.replyingCommentId}`)?.focus();
+      return;
+    }
+
+    if (target.closest('[data-cancel-reply]')) {
+      e.stopPropagation();
+      state.replyingCommentId = null;
+      renderReviewSidebar();
+      return;
+    }
+
+    const submitReply = target.closest<HTMLElement>('[data-submit-reply]');
+    if (submitReply) {
+      e.stopPropagation();
+      const cid = submitReply.dataset.submitReply!;
+      const ta = document.getElementById(`replyInput_${cid}`) as HTMLTextAreaElement | null;
+      const body = ta?.value.trim();
+      if (!body) return;
+      try {
+        const res = await callTool<{ comment: ReviewCommentUI; sidecarMtimeMs?: number }>('review_add_reply', {
+          filePath: doc.filePath,
+          commentId: cid,
+          body,
+          author: '作者',
+        });
+        doc.comments = (doc.comments || []).map((c) => (c.id === cid ? res.comment : c));
+        if (res.sidecarMtimeMs) state.lastSidecarMtimeMs = res.sidecarMtimeMs;
+        state.replyingCommentId = null;
+        renderReviewSidebar({ force: true });
+      } catch (err) {
+        showToast(`回复失败：${err instanceof Error ? err.message : String(err)}`, 3500);
+      }
+      return;
+    }
+
+    const startEdit = target.closest<HTMLElement>('[data-start-edit]');
+    if (startEdit) {
+      e.stopPropagation();
+      state.editingCommentId = startEdit.dataset.startEdit!;
+      state.replyingCommentId = null;
+      renderReviewSidebar({ force: true });
+      document.getElementById(`editInput_${state.editingCommentId}`)?.focus();
+      return;
+    }
+
+    if (target.closest('[data-cancel-edit]')) {
+      e.stopPropagation();
+      state.editingCommentId = null;
+      renderReviewSidebar({ force: true });
+      return;
+    }
+
+    const saveEdit = target.closest<HTMLElement>('[data-save-edit]');
+    if (saveEdit) {
+      e.stopPropagation();
+      const cid = saveEdit.dataset.saveEdit!;
+      const ta = document.getElementById(`editInput_${cid}`) as HTMLTextAreaElement | null;
+      const body = ta?.value.trim();
+      if (!body) return;
+      try {
+        const res = await callTool<{ comments: ReviewCommentUI[]; sidecarMtimeMs?: number }>('review_update_comment', {
+          filePath: doc.filePath,
+          commentId: cid,
+          body,
+        });
+        doc.comments = res.comments;
+        if (res.sidecarMtimeMs) state.lastSidecarMtimeMs = res.sidecarMtimeMs;
+        state.editingCommentId = null;
+        renderAll({ preserveSelection: true });
+      } catch (err) {
+        showToast(`更新批注失败：${err instanceof Error ? err.message : String(err)}`, 3500);
+      }
+      return;
+    }
+
+    const toggleResolve = target.closest<HTMLElement>('[data-toggle-resolve]');
+    if (toggleResolve) {
+      e.stopPropagation();
+      const cid = toggleResolve.dataset.toggleResolve!;
+      const nextStatus = toggleResolve.dataset.nextStatus as 'open' | 'resolved';
+      try {
+        const res = await callTool<{ comments: ReviewCommentUI[]; sidecarMtimeMs?: number }>('review_update_comment', {
+          filePath: doc.filePath,
+          commentId: cid,
+          status: nextStatus,
+        });
+        doc.comments = res.comments;
+        if (res.sidecarMtimeMs) state.lastSidecarMtimeMs = res.sidecarMtimeMs;
+        if (nextStatus === 'resolved') state.selectedCommentIds.delete(cid);
+        renderAll({ preserveSelection: true });
+        showToast(nextStatus === 'resolved' ? '已标记为已解决' : '已重新打开批注');
+      } catch (err) {
+        showToast(`切换批注状态失败：${err instanceof Error ? err.message : String(err)}`, 3500);
+      }
+      return;
+    }
+
+    const delBtn = target.closest<HTMLElement>('[data-delete-comment]');
+    if (delBtn) {
+      e.stopPropagation();
+      const cid = delBtn.dataset.deleteComment!;
+      try {
+        const res = await callTool<{ comments: ReviewCommentUI[]; sidecarMtimeMs?: number }>('review_delete_comment', {
+          filePath: doc.filePath,
+          commentId: cid,
+        });
+        doc.comments = res.comments;
+        if (res.sidecarMtimeMs) state.lastSidecarMtimeMs = res.sidecarMtimeMs;
+        state.selectedCommentIds.delete(cid);
+        if (state.activeCommentId === cid) state.activeCommentId = null;
+        renderAll({ preserveSelection: true });
+        showToast('已删除批注');
+      } catch (err) {
+        showToast(`删除批注失败：${err instanceof Error ? err.message : String(err)}`, 3500);
+      }
+      return;
+    }
+
+    if (target.closest('[data-stop-card]')) return;
+
+    const commentCard = target.closest<HTMLElement>('[data-comment-card]');
+    if (commentCard) {
+      const cid = commentCard.dataset.commentCard!;
+      state.activeCommentId = cid;
+      state.activeRevId = null;
+      renderAll({ preserveSelection: true });
+      if (state.editorMode === 'review') {
+        document.querySelector<HTMLElement>(`#paperBody mark[data-comment-id="${CSS.escape(cid)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } else {
+        const c = doc.comments?.find((x) => x.id === cid);
+        if (c) liveEditor?.scrollToComment(c);
+      }
+      return;
+    }
+
+    const revCard = target.closest<HTMLElement>('[data-rev-card]');
+    if (revCard) {
+      const rid = revCard.dataset.revCard!;
+      state.activeRevId = rid;
+      state.activeCommentId = null;
+      if (state.viewMode !== 'all') state.viewMode = 'all';
+      renderAll({ preserveSelection: true });
+      if (state.editorMode === 'review') {
+        document.querySelector<HTMLElement>(`#paperBody [data-rev-id="${CSS.escape(rid)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } else {
+        liveEditor?.scrollToRevision(rid);
+      }
+    }
+  });
+
+  $('reviewList').addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      const target = e.target as HTMLElement;
+      if (target.id.startsWith('replyInput_')) {
+        const cid = target.id.slice('replyInput_'.length);
+        document.querySelector<HTMLButtonElement>(`[data-submit-reply="${CSS.escape(cid)}"]`)?.click();
+      } else if (target.id.startsWith('editInput_')) {
+        const cid = target.id.slice('editInput_'.length);
+        document.querySelector<HTMLButtonElement>(`[data-save-edit="${CSS.escape(cid)}"]`)?.click();
+      }
+    }
+  });
+
+  window.addEventListener('focus', checkExternalUpdates);
+  pollIntervalId = window.setInterval(checkExternalUpdates, 5000);
+}
+
+// ==================== Dual-Transport Lifecycle (MCP Apps + Local Edge Bridge) ====================
+let initialLoadTriggered = false;
+
+function requestOpenDedup(filePath?: string | null, workspaceRoot?: string, viewMode?: ViewMode) {
+  if (viewMode) state.viewMode = viewMode;
+  const key = `${filePath || ''}|${workspaceRoot || ''}`;
+  if (state.loading && key === state.lastRequestedOpenKey) return;
+  state.lastRequestedOpenKey = key;
+  initialLoadTriggered = true;
+  loadDocument(filePath || undefined, workspaceRoot || undefined, { preserveScroll: Boolean(filePath && filePath === state.loadedFilePath) });
+}
+
+function applyHostContextLayout(ctx: Record<string, any> | null | undefined) {
+  if (!ctx) return;
+  if (ctx.theme === 'dark' || ctx.theme === 'light') {
+    state.hostTheme = ctx.theme;
+    applyEffectiveTheme();
+  }
+  if (ctx.styles?.variables && state.uiTheme === 'auto') {
+    applyHostStyleVariables(ctx.styles.variables);
+  }
+  if (ctx.displayMode === 'inline' || ctx.displayMode === 'fullscreen' || ctx.displayMode === 'pip') {
+    state.displayMode = ctx.displayMode;
+  }
+  if (Array.isArray(ctx.availableDisplayModes)) {
+    state.canFullscreen = ctx.availableDisplayModes.includes('fullscreen');
+  }
+  // Prevent inline iframe height collapse (e.g. Cursor ~649x800px inline frame!) when autoResize is off
+  if (app && ctx.displayMode === 'inline' && ctx.containerDimensions) {
+    const dims = ctx.containerDimensions as { height?: number; maxHeight?: number };
+    if (typeof dims.height !== 'number') {
+      const targetHeight = Math.max(480, Math.min(dims.maxHeight ?? 760, 780));
+      document.documentElement.style.height = `${targetHeight}px`;
+      document.body.style.height = `${targetHeight}px`;
+      app.sendSizeChanged({ height: targetHeight }).catch(() => {});
+    } else {
+      document.documentElement.style.height = '100%';
+      document.body.style.height = '100%';
+    }
+  } else if (ctx.displayMode === 'fullscreen') {
+    document.documentElement.style.height = '100%';
+    document.body.style.height = '100%';
+  }
+  renderHeaderState();
+  window.requestAnimationFrame(() => liveEditor?.requestMeasure());
+}
+
+function cleanupResources() {
+  flushEagerSave();
+  if (pollIntervalId) window.clearInterval(pollIntervalId);
+  if (autoSaveTimer) window.clearTimeout(autoSaveTimer);
+  if (sidebarSyncTimer) window.clearTimeout(sidebarSyncTimer);
+  if (prefsSaveTimer) window.clearTimeout(prefsSaveTimer);
+  if (toastTimer) window.clearTimeout(toastTimer);
+  if (rejectConfirmTimer) window.clearTimeout(rejectConfirmTimer);
+  if (bridgeEventSource) {
+    bridgeEventSource.close();
+    bridgeEventSource = null;
+  }
+  liveEditor?.destroy();
+  liveEditor = null;
+}
+
+if (app) {
+  app.ontoolinput = ({ arguments: args }) => {
+    const a = (args || {}) as { filePath?: string; workspaceRoot?: string; viewMode?: ViewMode };
+    if (a.filePath || a.workspaceRoot) {
+      requestOpenDedup(a.filePath, a.workspaceRoot, a.viewMode);
+    }
+  };
+
+  app.ontoolresult = (result) => {
+    const sc = (result?.structuredContent || {}) as {
+      filePath?: string | null;
+      workspaceRoot?: string;
+      viewMode?: ViewMode;
+    };
+    requestOpenDedup(sc.filePath, sc.workspaceRoot, sc.viewMode);
+  };
+
+  app.onteardown = async () => {
+    cleanupResources();
+    return {};
+  };
+
+  app.onhostcontextchanged = (ctx) => {
+    applyHostContextLayout(ctx as Record<string, any>);
+  };
+}
+
+async function bootstrap() {
+  applyStaticI18n();
+  wireEvents();
+
+  if (isStandaloneBrowserMode && bridgeConfig) {
+    // Strip session token from browser address bar for cleanliness
+    try {
+      if (window.location.search.includes('token=')) {
+        window.history.replaceState({}, document.title, window.location.pathname);
+      }
+    } catch {
+      // ignore
+    }
+
+    // Match OS dark/light preference cleanly in standalone browser mode (respecting saved uiTheme override)
+    applyEffectiveTheme();
+
+    state.canMessage = false;
+    state.canUpdateContext = false;
+    state.isAntigravityHost = false;
+    state.canFullscreen = false;
+    renderHeaderState();
+
+    // Live SSE channel so subsequent `open_md_review` calls from Codex/DSH reuse this tab!
+    bridgeEventSource = new EventSource(`/api/events?token=${encodeURIComponent(bridgeConfig.token)}`);
+    bridgeEventSource.addEventListener('open', (ev) => {
+      try {
+        const data = JSON.parse((ev as MessageEvent).data) as {
+          filePath?: string | null;
+          workspaceRoot?: string;
+          viewMode?: ViewMode;
+        };
+        requestOpenDedup(data.filePath, data.workspaceRoot, data.viewMode);
+      } catch {
+        // ignore malformed SSE event
+      }
+    });
+
+    window.addEventListener('beforeunload', flushEagerSave);
+
+    const init = bridgeConfig.initialOpen;
+    if (init && (init.filePath || init.workspaceRoot)) {
+      requestOpenDedup(init.filePath, init.workspaceRoot, init.viewMode);
+    } else {
+      loadDocument();
+    }
+    return;
+  }
+
+  if (!app) return;
+  await app.connect();
+
+  const hostInfo = app.getHostVersion?.();
+  state.isAntigravityHost = /antigravity/i.test(hostInfo?.name || '');
+
+  const ctx = app.getHostContext();
+  applyHostContextLayout(ctx as Record<string, any>);
+
+  const caps = app.getHostCapabilities();
+  state.canMessage = Boolean(caps?.message);
+  state.canUpdateContext = Boolean(caps?.updateModelContext);
+  renderHeaderState();
+
+  window.setTimeout(() => {
+    if (!initialLoadTriggered && !state.doc) {
+      loadDocument();
+    }
+  }, 180);
+}
+
+bootstrap().catch((err) => {
+  console.error('[md-review UI] bootstrap error:', err);
+  showToast(`初始化连接失败：${String(err)}`, 5000);
+});

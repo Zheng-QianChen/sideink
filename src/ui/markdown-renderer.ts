@@ -1,0 +1,545 @@
+import { marked } from 'marked';
+import katex from 'katex';
+import type { RevisionHunk } from '../shared/diff-engine.js';
+
+export type RevisionHunkUI = RevisionHunk;
+
+export interface CommentReplyUI {
+  id: string;
+  author: string;
+  body: string;
+  createdAt: string;
+}
+
+export interface ReviewCommentUI {
+  id: string;
+  quote: string;
+  prefix: string;
+  suffix: string;
+  headingContext: string;
+  lineHint: number;
+  body: string;
+  author: string;
+  category: 'revision' | 'question' | 'citation' | 'polish' | 'praise';
+  status: 'open' | 'resolved';
+  createdAt: string;
+  updatedAt: string;
+  replies: CommentReplyUI[];
+}
+
+export interface BibEntryUI {
+  key: string;
+  type: string;
+  author: string;
+  shortAuthor: string;
+  title: string;
+  year: string;
+  venue: string;
+}
+
+export interface TocHeading {
+  id: string;
+  level: number;
+  text: string;
+}
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function decodeURIComponentSafe(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+const FORBIDDEN_TAGS = new Set([
+  'SCRIPT',
+  'STYLE',
+  'IFRAME',
+  'OBJECT',
+  'EMBED',
+  'FORM',
+  'INPUT',
+  'TEXTAREA',
+  'BUTTON',
+  'SELECT',
+  'META',
+  'LINK',
+  'BASE',
+  'AUDIO',
+  'VIDEO',
+  'SOURCE',
+  'TEMPLATE',
+]);
+
+/**
+ * Strict DOM sanitizer for rendered Markdown HTML (defense-in-depth against raw HTML XSS,
+ * inline event handlers, javascript: URLs, <style> hijacking, and DOM clobbering).
+ * Preserves academic HTML, KaTeX spans/MathML/SVG, safe data:image URIs, and Track Changes tags.
+ */
+export function sanitizeRenderedHtml(rawHtml: string): string {
+  if (typeof document === 'undefined') return rawHtml;
+  const tpl = document.createElement('template');
+  tpl.innerHTML = rawHtml;
+
+  const walk = (root: Node) => {
+    const children = Array.from(root.childNodes);
+    for (const node of children) {
+      if (node.nodeType === Node.COMMENT_NODE) {
+        node.parentNode?.removeChild(node);
+        continue;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      const el = node as Element;
+      const tag = el.tagName.toUpperCase();
+      if (FORBIDDEN_TAGS.has(tag)) {
+        el.parentNode?.removeChild(el);
+        continue;
+      }
+
+      // Scrub dangerous attributes
+      for (const attr of Array.from(el.attributes)) {
+        const name = attr.name.toLowerCase();
+        const val = attr.value.trim();
+        if (name.startsWith('on') || name === 'srcdoc' || name === 'formaction') {
+          el.removeAttribute(attr.name);
+          continue;
+        }
+        if (name === 'href' || name === 'xlink:href') {
+          if (!/^(https?:|mailto:|#)/i.test(val)) {
+            el.removeAttribute(attr.name);
+          }
+          continue;
+        }
+        if (name === 'src') {
+          if (!/^data:image\/(png|jpeg|jpg|gif|webp|svg\+xml|bmp);base64,/i.test(val) && !/^blob:/i.test(val)) {
+            el.removeAttribute(attr.name);
+          }
+          continue;
+        }
+        // Allow data-pending-src / data-img-width for lazy local image hydration
+        if (name === 'data-pending-src' || name === 'data-img-width') {
+          continue;
+        }
+        // Prevent DOM clobbering of host UI element IDs: only allow our own sec-* / mdr-fn-* IDs
+        if (name === 'id' && !/^(sec-\d+|mdr-fn-[A-Za-z0-9_-]+)$/.test(val)) {
+          el.removeAttribute(attr.name);
+        }
+        if (name === 'name') {
+          el.removeAttribute(attr.name);
+        }
+      }
+
+      walk(el);
+    }
+  };
+
+  walk(tpl.content);
+  return tpl.innerHTML;
+}
+
+function wrapSegmentLines(text: string, tag: 'del' | 'ins', revId: string): string {
+  if (!text) return '';
+  const cls = tag === 'del' ? 'tc-del' : 'tc-ins';
+
+  if (!text.includes('\n') && !text.includes('|')) {
+    return `<${tag} class="${cls}" data-rev-id="${revId}">${text}</${tag}>`;
+  }
+
+  const lines = text.split('\n');
+  let insideFence = false;
+  return lines
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+        insideFence = !insideFence;
+        return line;
+      }
+      if (insideFence) return line;
+      if (trimmed === '$$' || trimmed === '\\[' || trimmed === '\\]') return line;
+      if (/^\|?[\s:|-]+\|?$/.test(trimmed) && trimmed.includes('|') && trimmed.includes('-')) {
+        return tag === 'del' ? '' : line;
+      }
+      if (trimmed.includes('|') && !trimmed.startsWith('>') && !trimmed.startsWith('#')) {
+        const hasOuter = trimmed.startsWith('|') && trimmed.endsWith('|');
+        const inner = (hasOuter ? trimmed.slice(1, -1) : trimmed).split('|');
+        const wrappedCells = inner.map((cell) => {
+          const ct = cell.trim();
+          if (!ct) return cell;
+          return ` <${tag} class="${cls}" data-rev-id="${revId}">${ct}</${tag}> `;
+        });
+        return hasOuter ? `|${wrappedCells.join('|')}|` : wrappedCells.join('|');
+      }
+      const blockPrefix = line.match(/^(\s*(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+\.\s+))(.*)$/);
+      if (blockPrefix) {
+        const [, prefix, rest] = blockPrefix;
+        if (!rest.trim()) return line;
+        return `${prefix}<${tag} class="${cls}" data-rev-id="${revId}">${rest}</${tag}>`;
+      }
+      return `<${tag} class="${cls}" data-rev-id="${revId}">${line}</${tag}>`;
+    })
+    .join('\n');
+}
+
+export function buildTrackChangesMarkdown(currentFull: string, revisions: RevisionHunkUI[]): string {
+  if (!revisions.length) return currentFull;
+
+  const fmMatch = currentFull.match(/^---\n([\s\S]*?)\n---\n?/);
+  const fmEnd = fmMatch && /^[A-Za-z0-9_-]+\s*:/m.test(fmMatch[1]) ? fmMatch[0].length : 0;
+
+  let result = '';
+  let cursor = 0;
+
+  for (const h of revisions) {
+    if (h.newEnd <= fmEnd) continue;
+    const start = Math.max(h.newStart, cursor);
+    if (start > cursor) {
+      result += currentFull.slice(cursor, start);
+    }
+    if (h.oldText) {
+      result += wrapSegmentLines(h.oldText, 'del', h.id);
+    }
+    if (h.newText) {
+      result += wrapSegmentLines(h.newText, 'ins', h.id);
+    }
+    cursor = Math.max(cursor, h.newEnd);
+  }
+  if (cursor < currentFull.length) {
+    result += currentFull.slice(cursor);
+  }
+  return result;
+}
+
+export function stripFrontmatter(md: string): string {
+  const m = md.match(/^---\n([\s\S]*?)\n---\n?/);
+  if (m && /^[A-Za-z0-9_-]+\s*:/m.test(m[1])) {
+    return md.slice(m[0].length);
+  }
+  return md;
+}
+
+export function renderAcademicMarkdown(
+  rawMd: string,
+  bibliography: Record<string, BibEntryUI>,
+  images: Record<string, string>,
+): { html: string; toc: TocHeading[] } {
+  const body = stripFrontmatter(rawMd);
+
+  // 1. Stash fenced code blocks FIRST (supports 3+ backticks/tildes with matching length) so code samples are never mangled!
+  const codePlaceholders: string[] = [];
+  let text = body.replace(/^([ \t]*)(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\2[ \t]*$/gm, (m) => {
+    const idx = codePlaceholders.length;
+    codePlaceholders.push(m);
+    return `@@MDRCODEBLOCK_${idx}@@`;
+  });
+
+  // 2. Stash inline code spans before image/footnote/math transforms
+  const inlineCodePlaceholders: string[] = [];
+  text = text.replace(/`[^`\n]+`/g, (m) => {
+    const idx = inlineCodePlaceholders.length;
+    inlineCodePlaceholders.push(m);
+    return `@@MDRINLINECODE_${idx}@@`;
+  });
+
+  // 3. Normalize Obsidian wikilink images ![[file.png]] and HTML <img> outside code blocks
+  text = text
+    .replace(/!\[\[([^\]|\n]+?)(?:\|([^\]]*))?\]\]/g, (_, target, extra) => {
+      const cleanSrc = target.trim();
+      const alt = extra && !/^\d+(?:px|%)?$/.test(extra.trim()) ? extra.trim() : '';
+      return `![${alt}](<${cleanSrc}>)`;
+    })
+    .replace(/(!\[[^\]]*\]\((?:<[^>\n]+>|[^\n)]+?)\))\{[^}\n]*\}/g, '$1')
+    .replace(/<img\b([^>]*)\bsrc\s*=\s*["']([^"']+)["']([^>]*)\/?>/gi, (full, pre, rawSrc, post) => {
+      const src = rawSrc.trim();
+      if (/^(data:image\/|blob:)/i.test(src)) return full;
+      const attrs = `${pre} ${post}`;
+      const altM = attrs.match(/\balt\s*=\s*["']([^"']*)["']/i);
+      const widthM = attrs.match(/\bwidth\s*=\s*["']?([^"'\s>]+)["']?/i);
+      const alt = altM ? altM[1] : '';
+      const widthAttr = widthM ? ` data-img-width="${escapeHtml(widthM[1])}"` : '';
+      const cached = images[src];
+      if (cached) {
+        return `<figure class="mdr-figure"><img src="${escapeHtml(cached)}" alt="${escapeHtml(alt)}"${widthAttr} />${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}</figure>`;
+      }
+      return `<figure class="mdr-figure mdr-figure-loading"><img data-pending-src="${escapeHtml(src)}" alt="${escapeHtml(alt)}"${widthAttr} /><div class="mdr-figure-placeholder">正在加载图片：${escapeHtml(alt || src)}</div>${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}</figure>`;
+    });
+
+  // 4. Extract footnote definitions outside code blocks
+  const footnoteDefs = new Map<string, string>();
+  text = text.replace(/^\[\^([^\]]+)\]:\s*(.+)$/gm, (_, id, defText) => {
+    footnoteDefs.set(id.trim(), defText.trim());
+    return '';
+  });
+
+  const mathPlaceholders: string[] = [];
+  const stashMath = (expr: string, displayMode: boolean): string => {
+    const idx = mathPlaceholders.length;
+    let rendered = '';
+    try {
+      rendered = katex.renderToString(expr.trim(), {
+        displayMode,
+        throwOnError: false,
+        strict: 'ignore',
+        trust: false,
+      });
+    } catch {
+      rendered = `<code class="mdr-math-err">${escapeHtml(expr)}</code>`;
+    }
+    const wrapper = displayMode
+      ? `<div class="mdr-math-display">${rendered}</div>`
+      : `<span class="mdr-math-inline">${rendered}</span>`;
+    mathPlaceholders.push(wrapper);
+    return `@@MDRMATH_${idx}@@`;
+  };
+
+  text = text.replace(/\$\$([\s\S]+?)\$\$/g, (_, expr) => stashMath(expr, true));
+  text = text.replace(/\\\[([\s\S]+?)\\\]/g, (_, expr) => stashMath(expr, true));
+  text = text.replace(
+    /\\begin\{(equation\*?|align\*?|gather\*?|multline\*?|eqnarray\*?)\}([\s\S]+?)\\end\{\1\}/g,
+    (full) => stashMath(full, true),
+  );
+  text = text.replace(/\\\(([^\n]+?)\\\)/g, (_, expr) => stashMath(expr, false));
+  // Inline math $...$ (avoid currency like $500万 or $50-$100)
+  text = text.replace(/(?<!\\)\$(?!\s)([^\n$]+?)(?<!\s)\$(?!\d)/g, (full, expr) => {
+    if (/^\d+(?:[.,]\d+)?$/.test(expr.trim())) return full;
+    return stashMath(expr, false);
+  });
+
+  const citePlaceholders: string[] = [];
+  text = text.replace(/\[((?:@[A-Za-z0-9_.:-]+(?:\s*;\s*)?)+)\]/g, (_, inner) => {
+    const keys = inner
+      .split(';')
+      .map((s: string) => s.trim().replace(/^@/, ''))
+      .filter(Boolean);
+    const chips = keys.map((k: string) => {
+      const entry = bibliography[k];
+      if (entry) {
+        const label = `${entry.shortAuthor}${entry.year ? ', ' + entry.year : ''}`;
+        const tip = [entry.author, entry.title, entry.venue, entry.year].filter(Boolean).join(' · ');
+        return `<span class="mdr-cite" data-cite-key="${escapeHtml(k)}" title="${escapeHtml(tip)}">${escapeHtml(label)}</span>`;
+      }
+      return `<span class="mdr-cite mdr-cite-raw" data-cite-key="${escapeHtml(k)}" title="Citation key: @${escapeHtml(k)}">${escapeHtml(k)}</span>`;
+    });
+    const idx = citePlaceholders.length;
+    citePlaceholders.push(`<span class="mdr-cite-group">(${chips.join('; ')})</span>`);
+    return `@@MDRCITE_${idx}@@`;
+  });
+
+  const usedFootnotes: string[] = [];
+  text = text.replace(/\[\^([^\]]+)\]/g, (_, rawId) => {
+    const id = rawId.trim();
+    if (!usedFootnotes.includes(id)) usedFootnotes.push(id);
+    const num = usedFootnotes.indexOf(id) + 1;
+    return `<sup class="mdr-fn-ref"><a href="#mdr-fn-${escapeHtml(id)}" data-fn-id="${escapeHtml(id)}">[${num}]</a></sup>`;
+  });
+
+  text = text.replace(/@@MDRINLINECODE_(\d+)@@/g, (_, idx) => inlineCodePlaceholders[Number(idx)] ?? '');
+  text = text.replace(/@@MDRCODEBLOCK_(\d+)@@/g, (_, idx) => codePlaceholders[Number(idx)] ?? '');
+
+  const toc: TocHeading[] = [];
+  const renderer = new marked.Renderer();
+  let headingCounter = 0;
+
+  renderer.heading = function ({ tokens, depth }) {
+    const rendered = this.parser.parseInline(tokens);
+    const plain = rendered.replace(/<[^>]+>/g, '').replace(/@@MDR\w+_\d+@@/g, '').trim();
+    const id = `sec-${++headingCounter}`;
+    toc.push({ id, level: depth, text: plain });
+    return `<h${depth} id="${id}" class="mdr-heading">${rendered}</h${depth}>\n`;
+  };
+
+  renderer.image = function ({ href, title, text: alt }) {
+    const rawHref = (href || '').trim();
+    const resolved = (rawHref && (images[rawHref] || images[decodeURIComponentSafe(rawHref)])) || rawHref;
+    const isSafe = /^(data:image\/|blob:)/i.test(resolved);
+    if (!isSafe) {
+      if (!rawHref || /^https?:\/\//i.test(rawHref)) {
+        return `<figure class="mdr-figure mdr-figure-missing"><div class="mdr-figure-placeholder">离线策略未加载远程图片：${escapeHtml(alt || rawHref)}</div>${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}</figure>`;
+      }
+      return `<figure class="mdr-figure mdr-figure-loading"><img data-pending-src="${escapeHtml(rawHref)}" alt="${escapeHtml(alt || '')}" ${title ? `title="${escapeHtml(title)}"` : ''} /><div class="mdr-figure-placeholder">正在加载图片：${escapeHtml(alt || rawHref)}</div>${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}</figure>`;
+    }
+    return `<figure class="mdr-figure"><img src="${escapeHtml(resolved)}" alt="${escapeHtml(alt || '')}" ${title ? `title="${escapeHtml(title)}"` : ''} />${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}</figure>`;
+  };
+
+  let html = marked.parse(text, {
+    gfm: true,
+    breaks: false,
+    renderer,
+  }) as string;
+
+  html = html.replace(/@@MDRMATH_(\d+)@@/g, (_, idx) => mathPlaceholders[Number(idx)] ?? '');
+  html = html.replace(/@@MDRCITE_(\d+)@@/g, (_, idx) => citePlaceholders[Number(idx)] ?? '');
+  // Contain wide academic tables in a horizontal scroller so they never expand .cm-content past .paper-sheet margins!
+  html = html.replace(/<table\b[\s\S]*?<\/table>/gi, (tbl) => `<div class="mdr-table-scroll">${tbl}</div>`);
+
+  if (usedFootnotes.length > 0 && footnoteDefs.size > 0) {
+    const items = usedFootnotes
+      .map((id, idx) => {
+        const rawDef = footnoteDefs.get(id) || '(未找到脚注定义)';
+        // Render inline math and Markdown formatting inside footnote definitions
+        const fnWithMath = rawDef
+          .replace(/\\\(([^\n]+?)\\\)/g, (_, expr) => stashMath(expr, false))
+          .replace(/(?<!\\)\$(?!\s)([^\n$]+?)(?<!\s)\$(?!\d)/g, (full, expr) =>
+            /^\d+(?:[.,]\d+)?$/.test(expr.trim()) ? full : stashMath(expr, false),
+          );
+        const defHtml = (marked.parseInline(fnWithMath, { gfm: true }) as string).replace(
+          /@@MDRMATH_(\d+)@@/g,
+          (_, mIdx) => mathPlaceholders[Number(mIdx)] ?? '',
+        );
+        return `<li id="mdr-fn-${escapeHtml(id)}"><span class="mdr-fn-num">[${idx + 1}]</span> ${defHtml}</li>`;
+      })
+      .join('');
+    html += `<section class="mdr-footnotes"><h4>注释 / Footnotes</h4><ol>${items}</ol></section>`;
+  }
+
+  return { html: sanitizeRenderedHtml(html), toc };
+}
+
+interface TextRun {
+  node: Text;
+  start: number;
+  end: number;
+}
+
+function collectTextRuns(root: HTMLElement, skipDeleted: boolean): { fullText: string; runs: TextRun[] } {
+  const runs: TextRun[] = [];
+  let fullText = '';
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = node.parentElement;
+      if (!parent) return NodeFilter.FILTER_REJECT;
+      if (skipDeleted && parent.closest('.tc-del')) return NodeFilter.FILTER_REJECT;
+      if (parent.closest('.katex-mathml')) return NodeFilter.FILTER_REJECT;
+      if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+
+  let current: Node | null;
+  while ((current = walker.nextNode())) {
+    const textNode = current as Text;
+    const len = textNode.nodeValue?.length || 0;
+    if (len === 0) continue;
+    runs.push({ node: textNode, start: fullText.length, end: fullText.length + len });
+    fullText += textNode.nodeValue || '';
+  }
+  return { fullText, runs };
+}
+
+function findBestQuoteSpan(
+  fullText: string,
+  quote: string,
+  prefix: string,
+  suffix: string,
+): { start: number; end: number } | null {
+  const candidates = [quote.trim(), quote.replace(/\*{1,3}|`|(?<!\w)_{1,2}(?!\w)/g, '').trim()].filter(Boolean);
+
+  for (const q of candidates) {
+    const positions: number[] = [];
+    let searchFrom = 0;
+    while (searchFrom < fullText.length) {
+      const idx = fullText.indexOf(q, searchFrom);
+      if (idx === -1) break;
+      positions.push(idx);
+      searchFrom = idx + 1;
+    }
+
+    if (positions.length === 1) {
+      return { start: positions[0], end: positions[0] + q.length };
+    }
+
+    if (positions.length > 1) {
+      let bestPos = positions[0];
+      let bestScore = -1;
+      const cleanPre = (prefix || '').slice(-24);
+      const cleanSuf = (suffix || '').slice(0, 24);
+      for (const pos of positions) {
+        let score = 0;
+        const before = fullText.slice(Math.max(0, pos - 30), pos);
+        const after = fullText.slice(pos + q.length, pos + q.length + 30);
+        if (cleanPre && before.includes(cleanPre.slice(-12))) score += 2;
+        if (cleanSuf && after.includes(cleanSuf.slice(0, 12))) score += 2;
+        if (score > bestScore) {
+          bestScore = score;
+          bestPos = pos;
+        }
+      }
+      return { start: bestPos, end: bestPos + q.length };
+    }
+  }
+
+  return null;
+}
+
+export function applyCommentHighlights(
+  container: HTMLElement,
+  comments: ReviewCommentUI[],
+  showResolved: boolean,
+  activeCommentId: string | null,
+): Set<string> {
+  const anchored = new Set<string>();
+  const visible = comments.filter((c) => showResolved || c.status === 'open');
+
+  for (const comment of visible) {
+    let { fullText, runs } = collectTextRuns(container, true);
+    let span = findBestQuoteSpan(fullText, comment.quote, comment.prefix, comment.suffix);
+    if (!span) {
+      ({ fullText, runs } = collectTextRuns(container, false));
+      span = findBestQuoteSpan(fullText, comment.quote, comment.prefix, comment.suffix);
+    }
+    if (!span) continue;
+
+    anchored.add(comment.id);
+
+    const intersecting = runs.filter((r) => r.end > span!.start && r.start < span!.end);
+    for (let i = intersecting.length - 1; i >= 0; i--) {
+      const run = intersecting[i];
+      const localStart = Math.max(0, span.start - run.start);
+      const localEnd = Math.min(run.end - run.start, span.end - run.start);
+      if (localStart >= localEnd) continue;
+
+      const textNode = run.node;
+      if (!textNode.parentNode) continue;
+
+      const fullVal = textNode.nodeValue || '';
+      const beforeText = fullVal.slice(0, localStart);
+      const matchText = fullVal.slice(localStart, localEnd);
+      const afterText = fullVal.slice(localEnd);
+
+      const frag = document.createDocumentFragment();
+      if (beforeText) frag.appendChild(document.createTextNode(beforeText));
+
+      const mark = document.createElement('mark');
+      mark.className =
+        `mdr-hl mdr-hl-${comment.category}` +
+        (comment.status === 'resolved' ? ' mdr-hl-resolved' : '') +
+        (activeCommentId === comment.id ? ' is-active' : '');
+      mark.dataset.commentId = comment.id;
+      mark.textContent = matchText;
+      frag.appendChild(mark);
+
+      if (afterText) frag.appendChild(document.createTextNode(afterText));
+      textNode.parentNode.replaceChild(frag, textNode);
+    }
+  }
+
+  return anchored;
+}
+
+export function annotateRevisionBlocks(container: HTMLElement): void {
+  const markers = container.querySelectorAll('.tc-del, .tc-ins');
+  markers.forEach((el) => {
+    const block = el.closest('p, li, blockquote, h1, h2, h3, h4, h5, h6, tr, pre, .mdr-math-display');
+    if (block) {
+      block.classList.add('mdr-has-revision');
+    }
+  });
+}

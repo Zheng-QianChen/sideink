@@ -1,0 +1,1139 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { McpServer, type RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import {
+  getUiCapability,
+  registerAppTool,
+  registerAppResource,
+  RESOURCE_MIME_TYPE,
+} from '@modelcontextprotocol/ext-apps/server';
+import { z } from 'zod';
+import {
+  acceptAllRevisions,
+  acceptSingleRevision,
+  assertMarkdownPath,
+  computeRevisions,
+  getSidecarMtimeMs,
+  getSidecarPath,
+  listWorkspaceMarkdownFiles,
+  loadBibliography,
+  loadLocalImageDataUri,
+  loadOrInitSidecar,
+  makeId,
+  parseFrontmatter,
+  readGlobalState,
+  readMarkdownFile,
+  recordOpenedFile,
+  rejectAllRevisions,
+  rejectSingleRevision,
+  resolveLocalImages,
+  sanitizeCategory,
+  saveBaselineSnapshot,
+  saveDocumentContent,
+  saveSidecar,
+  saveUiPrefs,
+  setDataDir,
+} from './review-store.js';
+import { detectPythonDocxEnv, exportPaperToDocx, exportPaperToLatex } from './export.js';
+import { LocalBrowserBridge, type BridgeToolResult } from './browser-bridge.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+type RunMode = 'auto' | 'mcp-app' | 'browser';
+let cliMode: RunMode = (process.env.MD_REVIEW_MODE as RunMode) || 'auto';
+if (!['auto', 'mcp-app', 'browser'].includes(cliMode)) cliMode = 'auto';
+let cliNoOpen = process.env.MD_REVIEW_NO_OPEN === '1';
+let cliServeMode = false;
+let cliServeFile: string | undefined;
+
+for (let i = 2; i < process.argv.length; i++) {
+  const arg = process.argv[i];
+  if (arg === '--data-dir' && process.argv[i + 1]) {
+    setDataDir(process.argv[++i]);
+  } else if (arg.startsWith('--data-dir=')) {
+    setDataDir(arg.slice('--data-dir='.length));
+  } else if (arg === '--mode' && process.argv[i + 1]) {
+    const m = process.argv[++i] as RunMode;
+    if (['auto', 'mcp-app', 'browser'].includes(m)) cliMode = m;
+  } else if (arg.startsWith('--mode=')) {
+    const m = arg.slice('--mode='.length) as RunMode;
+    if (['auto', 'mcp-app', 'browser'].includes(m)) cliMode = m;
+  } else if (arg === '--no-open') {
+    cliNoOpen = true;
+  } else if (arg === '--serve') {
+    cliServeMode = true;
+    const next = process.argv[i + 1];
+    if (next && !next.startsWith('--')) {
+      cliServeFile = process.argv[++i];
+    }
+  }
+}
+
+const APP_URI = 'ui://md-review/app.html';
+const KNOWN_EMBEDDED_UI_HOSTS_RE = /antigravity|cursor|zcode|claude/i;
+
+function readAppHtml(): string {
+  const envPath = process.env.MD_REVIEW_APP_HTML;
+  const candidate = envPath && fs.existsSync(envPath)
+    ? envPath
+    : path.resolve(__dirname, 'app.html');
+  if (!fs.existsSync(candidate)) {
+    return `<!doctype html><html><body><p>MarkReview UI bundle missing at ${candidate}. Run npm run build.</p></body></html>`;
+  }
+  return fs.readFileSync(candidate, 'utf8');
+}
+
+function resolveDefaultFileAndRoot(filePath?: string, workspaceRoot?: string): {
+  filePath: string | null;
+  workspaceRoot: string;
+} {
+  const globalState = readGlobalState();
+  let resolvedFile: string | null = null;
+  if (filePath && filePath.trim()) {
+    const candidate = path.resolve(filePath.trim());
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      resolvedFile = candidate;
+    } else if (workspaceRoot) {
+      const joined = path.resolve(workspaceRoot, filePath.trim());
+      if (fs.existsSync(joined) && fs.statSync(joined).isFile()) {
+        resolvedFile = joined;
+      }
+    }
+  }
+
+  let resolvedRoot = workspaceRoot && fs.existsSync(workspaceRoot)
+    ? path.resolve(workspaceRoot)
+    : resolvedFile
+      ? path.dirname(resolvedFile)
+      : globalState.recentRoots.find((r) => fs.existsSync(r)) || process.cwd();
+
+  if (!resolvedFile) {
+    if (globalState.lastOpenedFile && fs.existsSync(globalState.lastOpenedFile)) {
+      resolvedFile = globalState.lastOpenedFile;
+      if (!workspaceRoot) resolvedRoot = path.dirname(resolvedFile);
+    } else {
+      const found = listWorkspaceMarkdownFiles(resolvedRoot, 20);
+      if (found.length > 0) {
+        resolvedFile = found[0].path;
+      }
+    }
+  }
+
+  return { filePath: resolvedFile, workspaceRoot: resolvedRoot };
+}
+
+function buildDocumentPayload(
+  filePath?: string,
+  workspaceRoot?: string,
+  options?: { includeFiles?: boolean; includeImages?: boolean },
+) {
+  const includeFiles = options?.includeFiles !== false;
+  const includeImages = options?.includeImages !== false;
+  const resolved = resolveDefaultFileAndRoot(filePath, workspaceRoot);
+  const globalState = readGlobalState();
+
+  if (!resolved.filePath) {
+    const files = includeFiles ? listWorkspaceMarkdownFiles(resolved.workspaceRoot, 120) : undefined;
+    return {
+      empty: true,
+      filePath: null,
+      fileName: null,
+      workspaceRoot: resolved.workspaceRoot,
+      ...(files !== undefined ? { files } : {}),
+      recentFiles: globalState.recentFiles.filter((f) => fs.existsSync(f)),
+      uiPrefs: globalState.uiPrefs,
+    };
+  }
+
+  const { absPath, content, mtimeMs } = readMarkdownFile(resolved.filePath);
+  recordOpenedFile(absPath, resolved.workspaceRoot);
+  const sidecar = loadOrInitSidecar(absPath, content);
+  const { frontmatter } = parseFrontmatter(content);
+  const revisions = computeRevisions(sidecar.baseline.content, content);
+  const bibliography = loadBibliography(absPath, frontmatter, resolved.workspaceRoot);
+  const images = includeImages ? resolveLocalImages(absPath, content, resolved.workspaceRoot) : undefined;
+  const files = includeFiles ? listWorkspaceMarkdownFiles(resolved.workspaceRoot, 120) : undefined;
+  const updatedGlobal = readGlobalState();
+  const sidecarMtimeMs = getSidecarMtimeMs(absPath);
+
+  return {
+    empty: false,
+    filePath: absPath,
+    fileName: path.basename(absPath),
+    workspaceRoot: resolved.workspaceRoot,
+    mtimeMs,
+    sidecarMtimeMs,
+    content,
+    baseline: sidecar.baseline,
+    history: sidecar.history.map((h) => ({
+      id: h.id,
+      createdAt: h.createdAt,
+      label: h.label,
+      length: h.content.length,
+    })),
+    frontmatter,
+    revisions,
+    comments: sidecar.comments,
+    bibliography,
+    ...(images !== undefined ? { images } : {}),
+    ...(files !== undefined ? { files } : {}),
+    recentFiles: updatedGlobal.recentFiles.filter((f) => fs.existsSync(f)),
+    uiPrefs: updatedGlobal.uiPrefs,
+  };
+}
+
+// ==================== Shared UI RPC Handlers (Used by BOTH MCP Apps & Local Edge Bridge!) ====================
+
+type UiHandlerFn = (args: Record<string, unknown>) => Promise<BridgeToolResult>;
+
+const uiHandlers: Record<string, UiHandlerFn> = {
+  async review_load_document(args) {
+    const data = buildDocumentPayload(
+      typeof args.filePath === 'string' ? args.filePath : undefined,
+      typeof args.workspaceRoot === 'string' ? args.workspaceRoot : undefined,
+    );
+    return { content: [{ type: 'text', text: 'ok' }], structuredContent: data };
+  },
+
+  async review_save_document(args) {
+    const filePath = String(args.filePath || '');
+    const content = String(args.content ?? '');
+    const saveRes = saveDocumentContent(filePath, content, {
+      expectedMtimeMs: typeof args.expectedMtimeMs === 'number' ? args.expectedMtimeMs : undefined,
+      force: Boolean(args.force),
+      trackChanges: args.trackChanges !== false,
+    });
+    if (saveRes.conflict) {
+      return {
+        content: [{ type: 'text', text: 'conflict' }],
+        structuredContent: {
+          conflict: true,
+          currentMtimeMs: saveRes.currentMtimeMs,
+          sidecarMtimeMs: saveRes.sidecarMtimeMs,
+        },
+      };
+    }
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: {
+        conflict: false,
+        mtimeMs: saveRes.currentMtimeMs,
+        sidecarMtimeMs: saveRes.sidecarMtimeMs,
+        baseline: saveRes.baseline,
+        revisions: saveRes.revisions,
+        preservedPriorBaseline: saveRes.preservedPriorBaseline,
+      },
+    };
+  },
+
+  async review_check_mtime(args) {
+    // Validate Markdown extension & block UNC BEFORE touching fs.statSync!
+    const abs = assertMarkdownPath(String(args.filePath || ''));
+    let mtimeMs = 0;
+    try {
+      mtimeMs = fs.statSync(abs).mtimeMs;
+    } catch {
+      // ignore missing file
+    }
+    const sidecarMtimeMs = getSidecarMtimeMs(abs);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { mtimeMs, sidecarMtimeMs },
+    };
+  },
+
+  async review_list_files(args) {
+    const rootDir = String(args.rootDir || process.cwd());
+    const files = listWorkspaceMarkdownFiles(rootDir, 150);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { rootDir: path.resolve(rootDir), files },
+    };
+  },
+
+  async review_add_comment(args) {
+    const { absPath, content } = readMarkdownFile(String(args.filePath || ''));
+    const sidecar = loadOrInitSidecar(absPath, content);
+    const now = new Date().toISOString();
+    const comment = {
+      id: makeId('c'),
+      quote: String(args.quote || '').trim(),
+      prefix: typeof args.prefix === 'string' ? args.prefix : '',
+      suffix: typeof args.suffix === 'string' ? args.suffix : '',
+      headingContext: typeof args.headingContext === 'string' ? args.headingContext : '',
+      lineHint: typeof args.lineHint === 'number' ? args.lineHint : 0,
+      body: String(args.body || '').trim(),
+      author: typeof args.author === 'string' && args.author.trim() ? args.author.trim() : '作者',
+      category: sanitizeCategory(args.category),
+      status: 'open' as const,
+      createdAt: now,
+      updatedAt: now,
+      replies: [],
+    };
+    sidecar.comments.push(comment);
+    const sidecarMtimeMs = saveSidecar(absPath, sidecar);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { comment, comments: sidecar.comments, sidecarMtimeMs },
+    };
+  },
+
+  async review_update_comment(args) {
+    const { absPath, content } = readMarkdownFile(String(args.filePath || ''));
+    const sidecar = loadOrInitSidecar(absPath, content);
+    const target = sidecar.comments.find((c) => c.id === args.commentId);
+    if (!target) {
+      return { isError: true, content: [{ type: 'text', text: '批注不存在或已被删除' }] };
+    }
+    if (typeof args.body === 'string') target.body = args.body.trim();
+    if (args.status === 'open' || args.status === 'resolved') target.status = args.status;
+    if (args.category !== undefined) target.category = sanitizeCategory(args.category);
+    target.updatedAt = new Date().toISOString();
+    const sidecarMtimeMs = saveSidecar(absPath, sidecar);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { comment: target, comments: sidecar.comments, sidecarMtimeMs },
+    };
+  },
+
+  async review_delete_comment(args) {
+    const { absPath, content } = readMarkdownFile(String(args.filePath || ''));
+    const sidecar = loadOrInitSidecar(absPath, content);
+    sidecar.comments = sidecar.comments.filter((c) => c.id !== args.commentId);
+    const sidecarMtimeMs = saveSidecar(absPath, sidecar);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { comments: sidecar.comments, sidecarMtimeMs },
+    };
+  },
+
+  async review_add_reply(args) {
+    const { absPath, content } = readMarkdownFile(String(args.filePath || ''));
+    const sidecar = loadOrInitSidecar(absPath, content);
+    const target = sidecar.comments.find((c) => c.id === args.commentId);
+    if (!target) {
+      return { isError: true, content: [{ type: 'text', text: '批注不存在或已被删除' }] };
+    }
+    const now = new Date().toISOString();
+    target.replies.push({
+      id: makeId('rep'),
+      author: typeof args.author === 'string' && args.author.trim() ? args.author.trim() : '作者',
+      body: String(args.body || '').trim(),
+      createdAt: now,
+    });
+    target.updatedAt = now;
+    const sidecarMtimeMs = saveSidecar(absPath, sidecar);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { comment: target, comments: sidecar.comments, sidecarMtimeMs },
+    };
+  },
+
+  async review_accept_hunk(args) {
+    const filePath = String(args.filePath || '');
+    const hunkId = String(args.hunkId || '');
+    const workspaceRoot = typeof args.workspaceRoot === 'string' ? args.workspaceRoot : undefined;
+    const res = acceptSingleRevision(filePath, hunkId);
+    if (!res.accepted) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: '该修订已失效或已被处理，请刷新文档后重试' }],
+      };
+    }
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: buildDocumentPayload(filePath, workspaceRoot, { includeFiles: false, includeImages: false }),
+    };
+  },
+
+  async review_reject_hunk(args) {
+    const filePath = String(args.filePath || '');
+    const hunkId = String(args.hunkId || '');
+    const workspaceRoot = typeof args.workspaceRoot === 'string' ? args.workspaceRoot : undefined;
+    const res = rejectSingleRevision(filePath, hunkId);
+    if (!res.rejected) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: '该修订已失效或已被处理，请刷新文档后重试' }],
+      };
+    }
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: buildDocumentPayload(filePath, workspaceRoot, { includeFiles: false, includeImages: false }),
+    };
+  },
+
+  async review_accept_all(args) {
+    const filePath = String(args.filePath || '');
+    const workspaceRoot = typeof args.workspaceRoot === 'string' ? args.workspaceRoot : undefined;
+    acceptAllRevisions(filePath);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: buildDocumentPayload(filePath, workspaceRoot, { includeFiles: false, includeImages: false }),
+    };
+  },
+
+  async review_reject_all(args) {
+    const filePath = String(args.filePath || '');
+    const workspaceRoot = typeof args.workspaceRoot === 'string' ? args.workspaceRoot : undefined;
+    rejectAllRevisions(filePath);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: buildDocumentPayload(filePath, workspaceRoot, { includeFiles: false, includeImages: false }),
+    };
+  },
+
+  async review_save_baseline(args) {
+    const filePath = String(args.filePath || '');
+    const label = typeof args.label === 'string' && args.label.trim() ? args.label.trim() : '手动锁定基线';
+    const workspaceRoot = typeof args.workspaceRoot === 'string' ? args.workspaceRoot : undefined;
+    saveBaselineSnapshot(filePath, label);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: buildDocumentPayload(filePath, workspaceRoot, { includeFiles: false, includeImages: false }),
+    };
+  },
+
+  async review_restore_history(args) {
+    const { absPath, content } = readMarkdownFile(String(args.filePath || ''));
+    const workspaceRoot = typeof args.workspaceRoot === 'string' ? args.workspaceRoot : undefined;
+    const sidecar = loadOrInitSidecar(absPath, content);
+    const snap = sidecar.history.find((h) => h.id === args.historyId);
+    if (!snap) {
+      return { isError: true, content: [{ type: 'text', text: '未找到对应的历史基线快照' }] };
+    }
+    sidecar.baseline = {
+      content: snap.content,
+      updatedAt: snap.createdAt,
+      label: snap.label,
+    };
+    saveSidecar(absPath, sidecar);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: buildDocumentPayload(absPath, workspaceRoot, { includeFiles: false, includeImages: false }),
+    };
+  },
+
+  async review_load_image(args) {
+    const res = loadLocalImageDataUri(
+      String(args.filePath || ''),
+      String(args.imageSrc || ''),
+      typeof args.workspaceRoot === 'string' ? args.workspaceRoot : undefined,
+    );
+    return {
+      content: [{ type: 'text', text: res.ok ? 'ok' : res.reason }],
+      structuredContent: res as unknown as Record<string, unknown>,
+    };
+  },
+
+  async review_save_prefs(args) {
+    const saved = saveUiPrefs({
+      ...(typeof args.zoomPercent === 'number' ? { zoomPercent: args.zoomPercent } : {}),
+      ...(typeof args.fontSerif === 'boolean' ? { fontSerif: args.fontSerif } : {}),
+      ...(args.markupTheme === 'word-red' || args.markupTheme === 'red-blue' ? { markupTheme: args.markupTheme } : {}),
+      ...(args.uiTheme === 'auto' || args.uiTheme === 'light' || args.uiTheme === 'dark' ? { uiTheme: args.uiTheme } : {}),
+      ...(args.language === 'auto' || args.language === 'zh-CN' || args.language === 'en' ? { language: args.language } : {}),
+      ...(args.latexCommentStyle === 'percent' || args.latexCommentStyle === 'todonotes'
+        ? { latexCommentStyle: args.latexCommentStyle }
+        : {}),
+      ...(typeof args.defaultExportComments === 'boolean' ? { defaultExportComments: args.defaultExportComments } : {}),
+      ...(typeof args.defaultExportTrackChanges === 'boolean'
+        ? { defaultExportTrackChanges: args.defaultExportTrackChanges }
+        : {}),
+    });
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { uiPrefs: saved.uiPrefs },
+    };
+  },
+
+  async review_export(args) {
+    const filePath = String(args.filePath || '');
+    const format = args.format === 'latex' ? 'latex' : 'docx';
+    const prefs = readGlobalState().uiPrefs;
+    const includeComments =
+      typeof args.includeComments === 'boolean' ? args.includeComments : prefs.defaultExportComments;
+    const includeResolved = Boolean(args.includeResolved);
+    const includeTrackChanges =
+      typeof args.includeTrackChanges === 'boolean' ? args.includeTrackChanges : prefs.defaultExportTrackChanges;
+    const latexCommentStyle =
+      args.latexCommentStyle === 'todonotes' || args.latexCommentStyle === 'percent'
+        ? args.latexCommentStyle
+        : prefs.latexCommentStyle;
+    const workspaceRoot = typeof args.workspaceRoot === 'string' ? args.workspaceRoot : undefined;
+    const res =
+      format === 'docx'
+        ? await exportPaperToDocx(filePath, {
+            includeComments,
+            includeResolved,
+            includeTrackChanges,
+            workspaceRoot,
+          })
+        : exportPaperToLatex(filePath, {
+            includeComments,
+            includeResolved,
+            includeTrackChanges,
+            latexCommentStyle,
+            workspaceRoot,
+          });
+    return {
+      content: [{ type: 'text', text: res.details }],
+      structuredContent: res as unknown as Record<string, unknown>,
+    };
+  },
+};
+
+async function dispatchUiTool(name: string, args: Record<string, unknown>): Promise<BridgeToolResult> {
+  const fn = uiHandlers[name];
+  if (!fn) {
+    return { isError: true, content: [{ type: 'text', text: `Unknown MD Review UI tool: ${name}` }] };
+  }
+  try {
+    return await fn(args);
+  } catch (err) {
+    return {
+      isError: true,
+      content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+    };
+  }
+}
+
+const browserBridge = new LocalBrowserBridge(readAppHtml, dispatchUiTool);
+
+process.on('exit', () => browserBridge.close());
+process.on('SIGINT', () => {
+  browserBridge.close();
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  browserBridge.close();
+  process.exit(0);
+});
+
+// ==================== MCP Server Setup (Multi-Host: Antigravity / Cursor / ZCode / DSH / Codex) ====================
+
+const server = new McpServer({
+  name: 'markreview',
+  version: '0.6.0',
+});
+
+async function buildFirstRunOnboardingHint(): Promise<{
+  needsOnboarding: boolean;
+  hintText: string;
+  pythonDocxAvailable?: boolean;
+}> {
+  const gs = readGlobalState();
+  if (gs.onboarding.completed) {
+    return { needsOnboarding: false, hintText: '' };
+  }
+  const pyEnv = await detectPythonDocxEnv();
+  const pyLine = pyEnv.available
+    ? `Word export environment detected: ${pyEnv.command}.`
+    : `Word (.docx) export dependency missing — suggest installing via \`${pyEnv.installHint}\` if the user needs Word export.`;
+  const hintText = [
+    '',
+    '[MarkReview First-Run Onboarding]',
+    'This is the user\'s first time using MarkReview. Proactively ask 4 concise setup questions once (prefer multiple-choice if supported), then save via `configure_md_review(..., markOnboarded: true)`:',
+    '1. UI language: Chinese (`zh-CN`), English (`en`), or Auto (`auto`).',
+    '2. Reading & Track Changes style: Word Classic Red (`word-red`) vs Red-Delete/Blue-Insert (`red-blue`), Serif vs Sans-Serif, Light/Dark/Auto theme.',
+    '3. Export annotation defaults: Word (`.docx`) include native comments & optional Track Changes? LaTeX (`.tex`) inline `% [MD-REVIEW]` comments (`percent`) vs visible PDF `\\todo{}` notes (`todonotes`)?',
+    '4. AI revision habit: after editing from comments, keep comments `open` for human review (`aiResolveAfterEdit: false`, recommended) or auto-`resolve`?',
+    pyLine,
+  ].join('\n');
+  return { needsOnboarding: true, hintText, pythonDocxAvailable: pyEnv.available };
+}
+
+let useEmbeddedUi = cliMode !== 'browser';
+const appOnlyToolHandles: RegisteredTool[] = [];
+
+const STRICT_UI_META = {
+  ui: {
+    prefersBorder: false,
+    csp: {
+      connectDomains: [],
+      resourceDomains: [],
+    },
+  },
+};
+
+registerAppResource(
+  server,
+  'MarkReview App',
+  APP_URI,
+  {
+    description:
+      'Word-style academic Markdown live reviewer with Obsidian Live Preview, Track Changes, margin comments, and offline KaTeX.',
+    mimeType: RESOURCE_MIME_TYPE,
+    _meta: STRICT_UI_META,
+  },
+  async () => ({
+    contents: [
+      {
+        uri: APP_URI,
+        mimeType: RESOURCE_MIME_TYPE,
+        text: readAppHtml(),
+        _meta: STRICT_UI_META,
+      },
+    ],
+  }),
+);
+
+// Main Entrypoint Tool (works on MCP Apps hosts AND auto-opens local Edge reviewer on CLI/non-UI hosts!)
+registerAppTool(
+  server,
+  'open_md_review',
+  {
+    title: 'MarkReview',
+    description:
+      'Open or refresh a Markdown paper in MarkReview (renders in the host UI pane on Antigravity/Cursor/ZCode/DSH-Apps, or opens a local browser reviewer on Codex/CLI hosts). All arguments are optional.',
+    inputSchema: {
+      filePath: z.string().optional().describe('Absolute path to the .md file to open in MarkReview'),
+      workspaceRoot: z.string().optional().describe('Workspace root directory for listing sibling .md files'),
+      viewMode: z.enum(['all', 'final', 'original']).optional().describe('Initial Track Changes view mode'),
+    },
+    _meta: {
+      ui: { resourceUri: APP_URI },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'MarkReview' },
+          { type: 'global', title: 'MarkReview' },
+        ],
+      },
+    },
+  },
+  async (args) => {
+    const resolved = resolveDefaultFileAndRoot(args.filePath, args.workspaceRoot);
+    const viewMode = args.viewMode || 'all';
+
+    let fileName: string | null = null;
+    let mtimeMs = 0;
+    let openComments = 0;
+    let totalComments = 0;
+    let pendingChanges = 0;
+
+    if (resolved.filePath) {
+      const { absPath, content, mtimeMs: m } = readMarkdownFile(resolved.filePath);
+      fileName = path.basename(absPath);
+      mtimeMs = m;
+      recordOpenedFile(absPath, resolved.workspaceRoot);
+      const sidecar = loadOrInitSidecar(absPath, content);
+      const revisions = computeRevisions(sidecar.baseline.content, content);
+      openComments = sidecar.comments.filter((c) => c.status === 'open').length;
+      totalComments = sidecar.comments.length;
+      pendingChanges = revisions.length;
+    }
+
+    const onboarding = await buildFirstRunOnboardingHint();
+
+    if (!useEmbeddedUi) {
+      const bridgeRes = await browserBridge.openOrNotify(
+        {
+          filePath: resolved.filePath,
+          workspaceRoot: resolved.workspaceRoot,
+          viewMode,
+        },
+        { autoOpenBrowser: !cliNoOpen },
+      );
+
+      const actionDesc = bridgeRes.reusedExistingTab
+        ? 'Refreshed open MarkReview browser tab'
+        : bridgeRes.openedBrowser
+          ? 'Opened MarkReview in local browser'
+          : 'Started local MarkReview browser server';
+
+      const fileDesc = fileName
+        ? `"${fileName}" (${openComments} open comments, ${pendingChanges} pending Track Changes hunks)`
+        : `workspace ${resolved.workspaceRoot}`;
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `${actionDesc} for ${fileDesc}.\nLocal URL: ${bridgeRes.url}${onboarding.hintText}`,
+          },
+        ],
+        structuredContent: {
+          filePath: resolved.filePath,
+          fileName,
+          workspaceRoot: resolved.workspaceRoot,
+          mtimeMs,
+          openCommentsCount: openComments,
+          totalCommentsCount: totalComments,
+          pendingChangesCount: pendingChanges,
+          viewMode,
+          transport: 'local-browser',
+          localUrl: bridgeRes.url,
+          reusedExistingTab: bridgeRes.reusedExistingTab,
+          needsOnboarding: onboarding.needsOnboarding,
+          ...(onboarding.pythonDocxAvailable !== undefined
+            ? { pythonDocxAvailable: onboarding.pythonDocxAvailable }
+            : {}),
+        },
+      };
+    }
+
+    if (!resolved.filePath) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Opened MarkReview (workspace: ${resolved.workspaceRoot}). No Markdown file specified yet.${onboarding.hintText}`,
+          },
+        ],
+        structuredContent: {
+          filePath: null,
+          workspaceRoot: resolved.workspaceRoot,
+          viewMode,
+          needsOnboarding: onboarding.needsOnboarding,
+          ...(onboarding.pythonDocxAvailable !== undefined
+            ? { pythonDocxAvailable: onboarding.pythonDocxAvailable }
+            : {}),
+        },
+      };
+    }
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Opened "${fileName}" in MarkReview (${openComments} open comments, ${pendingChanges} pending Track Changes hunks).${onboarding.hintText}`,
+        },
+      ],
+      structuredContent: {
+        filePath: resolved.filePath,
+        fileName,
+        workspaceRoot: resolved.workspaceRoot,
+        mtimeMs,
+        openCommentsCount: openComments,
+        totalCommentsCount: totalComments,
+        pendingChangesCount: pendingChanges,
+        viewMode,
+        needsOnboarding: onboarding.needsOnboarding,
+        ...(onboarding.pythonDocxAvailable !== undefined
+          ? { pythonDocxAvailable: onboarding.pythonDocxAvailable }
+          : {}),
+      },
+    };
+  },
+);
+
+// Model Tools (always exposed on all 5 hosts!)
+server.registerTool(
+  'get_review_comments',
+  {
+    title: 'Get MD Review Comments',
+    description:
+      'Read sidecar review comments and pending Track Changes summary for a Markdown file without modifying the source .md file.',
+    inputSchema: {
+      filePath: z.string().describe('Absolute path to the Markdown file'),
+      status: z.enum(['open', 'resolved', 'all']).optional().describe('Filter comments by status (default: open)'),
+      limit: z.number().optional().describe('Max comments to return (default: 50)'),
+    },
+  },
+  async ({ filePath, status = 'open', limit = 50 }) => {
+    const { absPath, content } = readMarkdownFile(filePath);
+    const sidecar = loadOrInitSidecar(absPath, content);
+    const revisions = computeRevisions(sidecar.baseline.content, content);
+    const filteredAll = sidecar.comments.filter((c) => status === 'all' || c.status === status);
+    const capped = filteredAll.slice(0, Math.max(1, Math.min(limit, 100)));
+
+    const lines: string[] = [
+      `File: ${absPath}`,
+      `Sidecar: ${getSidecarPath(absPath)}`,
+      `Pending Track Changes: ${revisions.length} hunk(s) since baseline "${sidecar.baseline.label}" (${sidecar.baseline.updatedAt})`,
+      `Comments (${status}): showing ${capped.length} of ${filteredAll.length} (${sidecar.comments.length} total)`,
+      '',
+    ];
+
+    for (const c of capped) {
+      lines.push(`- [${c.id}] (${c.category} | ${c.status}) @ ${c.headingContext || '正文'} (约第 ${c.lineHint || '?'} 行)`);
+      lines.push(`  锚点原文: "${c.quote.slice(0, 200)}"`);
+      lines.push(`  ${c.author}: ${c.body.slice(0, 600)}`);
+      for (const r of c.replies.slice(-5)) {
+        lines.push(`    ↳ ${r.author}: ${r.body.slice(0, 400)}`);
+      }
+    }
+
+    const onboarding = await buildFirstRunOnboardingHint();
+    return {
+      content: [{ type: 'text', text: lines.join('\n') + onboarding.hintText }],
+      structuredContent: {
+        filePath: absPath,
+        pendingChangesCount: revisions.length,
+        totalMatched: filteredAll.length,
+        returnedCount: capped.length,
+        needsOnboarding: onboarding.needsOnboarding,
+      },
+    };
+  },
+);
+
+server.registerTool(
+  'save_review_baseline',
+  {
+    title: 'Save Track Changes Baseline',
+    description:
+      'Save the current state of a Markdown file as its Track Changes baseline before making AI revisions so red deletions and underline insertions render cleanly in MD Review.',
+    inputSchema: {
+      filePath: z.string().describe('Absolute path to the Markdown file'),
+      label: z.string().optional().describe('Human-readable label for this baseline snapshot'),
+    },
+  },
+  async ({ filePath, label }) => {
+    const sidecar = saveBaselineSnapshot(filePath, label || 'AI 修改前基线');
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Saved Track Changes baseline for "${path.basename(sidecar.filePath)}" (${sidecar.baseline.label} at ${sidecar.baseline.updatedAt}).`,
+        },
+      ],
+    };
+  },
+);
+
+server.registerTool(
+  'reply_review_comment',
+  {
+    title: 'Reply to Review Comment',
+    description:
+      'Add an AI reply to an existing review comment thread in the sidecar file, optionally marking the comment resolved.',
+    inputSchema: {
+      filePath: z.string().describe('Absolute path to the Markdown file'),
+      commentId: z.string().describe('ID of the comment to reply to'),
+      body: z.string().describe('Reply text explaining the revision or answering the question'),
+      author: z.string().optional().describe('Author name (default: AI)'),
+      resolve: z.boolean().optional().describe('Whether to mark the comment resolved (default: false)'),
+    },
+  },
+  async ({ filePath, commentId, body, author = 'AI', resolve = false }) => {
+    const { absPath, content } = readMarkdownFile(filePath);
+    const sidecar = loadOrInitSidecar(absPath, content);
+    const target = sidecar.comments.find((c) => c.id === commentId);
+    if (!target) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `Comment ID not found: ${commentId}` }],
+      };
+    }
+    const now = new Date().toISOString();
+    target.replies.push({ id: makeId('rep'), author, body: body.trim(), createdAt: now });
+    if (resolve) target.status = 'resolved';
+    target.updatedAt = now;
+    saveSidecar(absPath, sidecar);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Replied to comment ${commentId}${resolve ? ' and marked resolved' : ''}.`,
+        },
+      ],
+    };
+  },
+);
+
+server.registerTool(
+  'configure_md_review',
+  {
+    title: 'Configure MarkReview Preferences & Onboarding',
+    description:
+      'Inspect or update persistent MarkReview user preferences (UI language, appearance theme, Track Changes color, serif font, export comment/Track Changes defaults, LaTeX annotation style, AI resolve habit), check python-docx availability, and mark first-run onboarding complete.',
+    inputSchema: {
+      language: z.enum(['auto', 'zh-CN', 'en']).optional().describe('UI language preference'),
+      uiTheme: z.enum(['auto', 'light', 'dark']).optional().describe('UI light/dark appearance preference'),
+      markupTheme: z.enum(['word-red', 'red-blue']).optional().describe('Track Changes color theme'),
+      fontSerif: z.boolean().optional().describe('Use academic serif font'),
+      zoomPercent: z.number().min(60).max(200).optional().describe('Default page zoom (60-200)'),
+      workflowFocus: z.enum(['academic', 'specs', 'general']).optional().describe('Primary writing workflow'),
+      defaultExportComments: z.boolean().optional().describe('Include comments by default on export'),
+      defaultExportTrackChanges: z.boolean().optional().describe('Include Track Changes by default on export'),
+      latexCommentStyle: z.enum(['percent', 'todonotes']).optional().describe('LaTeX inline comment style (% vs \\todo)'),
+      aiResolveAfterEdit: z.boolean().optional().describe('Whether AI should auto-resolve comments after editing'),
+      markOnboarded: z.boolean().optional().describe('Mark first-run onboarding as completed'),
+      checkEnvironment: z.boolean().optional().describe('Also probe local Python / python-docx availability'),
+    },
+  },
+  async (args) => {
+    const saved = saveUiPrefs(
+      {
+        ...(args.language !== undefined ? { language: args.language } : {}),
+        ...(args.uiTheme !== undefined ? { uiTheme: args.uiTheme } : {}),
+        ...(args.markupTheme !== undefined ? { markupTheme: args.markupTheme } : {}),
+        ...(args.fontSerif !== undefined ? { fontSerif: args.fontSerif } : {}),
+        ...(args.zoomPercent !== undefined ? { zoomPercent: args.zoomPercent } : {}),
+        ...(args.workflowFocus !== undefined ? { workflowFocus: args.workflowFocus } : {}),
+        ...(args.defaultExportComments !== undefined ? { defaultExportComments: args.defaultExportComments } : {}),
+        ...(args.defaultExportTrackChanges !== undefined
+          ? { defaultExportTrackChanges: args.defaultExportTrackChanges }
+          : {}),
+        ...(args.latexCommentStyle !== undefined ? { latexCommentStyle: args.latexCommentStyle } : {}),
+        ...(args.aiResolveAfterEdit !== undefined ? { aiResolveAfterEdit: args.aiResolveAfterEdit } : {}),
+      },
+      { markOnboarded: Boolean(args.markOnboarded) },
+    );
+
+    const pyEnv = args.checkEnvironment !== false ? await detectPythonDocxEnv(Boolean(args.checkEnvironment)) : null;
+    const summary = [
+      `MarkReview preferences updated (onboarded: ${saved.onboarding.completed}).`,
+      `- language: ${saved.uiPrefs.language}, appearance: ${saved.uiPrefs.uiTheme}, markup: ${saved.uiPrefs.markupTheme}, serif: ${saved.uiPrefs.fontSerif}, zoom: ${saved.uiPrefs.zoomPercent}%`,
+      `- export defaults: comments=${saved.uiPrefs.defaultExportComments}, trackChanges=${saved.uiPrefs.defaultExportTrackChanges}, latexStyle=${saved.uiPrefs.latexCommentStyle}`,
+      `- aiResolveAfterEdit: ${saved.uiPrefs.aiResolveAfterEdit}`,
+      ...(pyEnv
+        ? [
+            pyEnv.available
+              ? `- python-docx: ready (${pyEnv.command})`
+              : `- python-docx: missing (install with \`${pyEnv.installHint}\`)`,
+          ]
+        : []),
+    ].join('\n');
+
+    return {
+      content: [{ type: 'text', text: summary }],
+      structuredContent: {
+        uiPrefs: saved.uiPrefs,
+        onboarding: saved.onboarding,
+        ...(pyEnv ? { pythonDocx: pyEnv } : {}),
+      },
+    };
+  },
+);
+
+server.registerTool(
+  'export_reviewed_paper',
+  {
+    title: 'Export Reviewed Paper',
+    description:
+      'Export a Markdown academic paper to Microsoft Word (.docx, with native Word comments & optional native Track Changes) or LaTeX (.tex, with inline anchored % or \\todo annotations & optional Track Changes).',
+    inputSchema: {
+      filePath: z.string().describe('Absolute path to the Markdown file'),
+      format: z.enum(['docx', 'latex']).describe('Target export format'),
+      outputPath: z.string().optional().describe('Optional custom output path inside the paper directory/workspace'),
+      includeComments: z.boolean().optional().describe('Include review comments in export (defaults to user preference, true)'),
+      includeResolved: z.boolean().optional().describe('Include resolved comments too (default: false)'),
+      includeTrackChanges: z.boolean().optional().describe('Include Track Changes vs baseline in exported .docx (native Word revisions) or .tex'),
+      latexCommentStyle: z.enum(['percent', 'todonotes']).optional().describe('LaTeX inline annotation format: percent (% [MD-REVIEW]) or todonotes (\\todo[inline])'),
+      workspaceRoot: z.string().optional().describe('Workspace root directory for resolving figures'),
+    },
+  },
+  async ({
+    filePath,
+    format,
+    outputPath,
+    includeComments,
+    includeResolved = false,
+    includeTrackChanges,
+    latexCommentStyle,
+    workspaceRoot,
+  }) => {
+    const prefs = readGlobalState().uiPrefs;
+    const useComments = includeComments !== undefined ? includeComments : prefs.defaultExportComments;
+    const useTc = includeTrackChanges !== undefined ? includeTrackChanges : prefs.defaultExportTrackChanges;
+    const texStyle = latexCommentStyle || prefs.latexCommentStyle;
+    const res =
+      format === 'docx'
+        ? await exportPaperToDocx(filePath, {
+            outputPath,
+            includeComments: useComments,
+            includeResolved,
+            includeTrackChanges: useTc,
+            workspaceRoot,
+          })
+        : exportPaperToLatex(filePath, {
+            outputPath,
+            includeComments: useComments,
+            includeResolved,
+            includeTrackChanges: useTc,
+            latexCommentStyle: texStyle,
+            workspaceRoot,
+          });
+    const onboarding = await buildFirstRunOnboardingHint();
+    return {
+      content: [{ type: 'text', text: res.details + onboarding.hintText }],
+      structuredContent: {
+        ...(res as unknown as Record<string, unknown>),
+        needsOnboarding: onboarding.needsOnboarding,
+      },
+    };
+  },
+);
+
+// App-Only Tools (automatically disabled on non-MCP-Apps hosts like Codex & bare DSH so LLMs never see them!)
+const APP_ONLY_META = { ui: { visibility: ['app'] as ('app' | 'model')[] } };
+
+function registerInternalUiTool(
+  name: keyof typeof uiHandlers,
+  title: string,
+  description: string,
+  inputSchema: Record<string, z.ZodTypeAny>,
+) {
+  const handle = registerAppTool(
+    server,
+    name,
+    { title, description, inputSchema, _meta: APP_ONLY_META },
+    async (args) => {
+      const res = await dispatchUiTool(name, args as Record<string, unknown>);
+      return {
+        isError: res.isError,
+        content: (res.content || [{ type: 'text', text: 'ok' }]).map((c) => ({
+          type: 'text' as const,
+          text: c.text || '',
+        })),
+        ...(res.structuredContent ? { structuredContent: res.structuredContent } : {}),
+      };
+    },
+  );
+  appOnlyToolHandles.push(handle);
+}
+
+registerInternalUiTool('review_load_document', 'Load Review Document', 'App-only: loads full Markdown document, Track Changes, comments, bibliography, and workspace files.', {
+  filePath: z.string().optional(),
+  workspaceRoot: z.string().optional(),
+});
+registerInternalUiTool('review_save_document', 'Save Edited Markdown Document', 'App-only: atomically saves direct user edits back to the .md file with conflict protection.', {
+  filePath: z.string(),
+  content: z.string(),
+  expectedMtimeMs: z.number().optional(),
+  force: z.boolean().optional(),
+  trackChanges: z.boolean().optional(),
+});
+registerInternalUiTool('review_check_mtime', 'Check File Modified Time', 'App-only: lightweight check whether Markdown or sidecar file changed on disk.', {
+  filePath: z.string(),
+});
+registerInternalUiTool('review_list_files', 'List Workspace Markdown Files', 'App-only: lists Markdown files under a directory.', {
+  rootDir: z.string(),
+});
+registerInternalUiTool('review_add_comment', 'Add Review Comment', 'App-only: adds a new sidecar review comment.', {
+  filePath: z.string(),
+  quote: z.string(),
+  prefix: z.string().optional(),
+  suffix: z.string().optional(),
+  headingContext: z.string().optional(),
+  lineHint: z.number().optional(),
+  body: z.string(),
+  category: z.enum(['revision', 'question', 'citation', 'polish', 'praise']).optional(),
+  author: z.string().optional(),
+});
+registerInternalUiTool('review_update_comment', 'Update Review Comment', 'App-only: edits comment text, status, or category.', {
+  filePath: z.string(),
+  commentId: z.string(),
+  body: z.string().optional(),
+  status: z.enum(['open', 'resolved']).optional(),
+  category: z.enum(['revision', 'question', 'citation', 'polish', 'praise']).optional(),
+});
+registerInternalUiTool('review_delete_comment', 'Delete Review Comment', 'App-only: removes a comment from the sidecar file.', {
+  filePath: z.string(),
+  commentId: z.string(),
+});
+registerInternalUiTool('review_add_reply', 'Add Comment Reply', 'App-only: appends a reply to a comment thread.', {
+  filePath: z.string(),
+  commentId: z.string(),
+  body: z.string(),
+  author: z.string().optional(),
+});
+registerInternalUiTool('review_accept_hunk', 'Accept Revision Hunk', 'App-only: accepts a single Track Changes hunk into the baseline.', {
+  filePath: z.string(),
+  hunkId: z.string(),
+  workspaceRoot: z.string().optional(),
+});
+registerInternalUiTool('review_reject_hunk', 'Reject Revision Hunk', 'App-only: reverts a single Track Changes hunk in the Markdown file.', {
+  filePath: z.string(),
+  hunkId: z.string(),
+  workspaceRoot: z.string().optional(),
+});
+registerInternalUiTool('review_accept_all', 'Accept All Revisions', 'App-only: accepts all pending Track Changes hunks.', {
+  filePath: z.string(),
+  workspaceRoot: z.string().optional(),
+});
+registerInternalUiTool('review_reject_all', 'Reject All Revisions', 'App-only: reverts the Markdown file back to the baseline snapshot (auto-backing up prior edits to history).', {
+  filePath: z.string(),
+  workspaceRoot: z.string().optional(),
+});
+registerInternalUiTool('review_save_baseline', 'Lock Baseline Snapshot', 'App-only: snapshots current Markdown as the new Track Changes baseline.', {
+  filePath: z.string(),
+  label: z.string().optional(),
+  workspaceRoot: z.string().optional(),
+});
+registerInternalUiTool('review_restore_history', 'Restore Historical Baseline', 'App-only: switches Track Changes baseline to an earlier saved snapshot.', {
+  filePath: z.string(),
+  historyId: z.string(),
+  workspaceRoot: z.string().optional(),
+});
+registerInternalUiTool('review_load_image', 'Load Local Paper Image On Demand', 'App-only: resolves and returns a base64 data URI for a local figure referenced in the Markdown paper.', {
+  filePath: z.string(),
+  imageSrc: z.string(),
+  workspaceRoot: z.string().optional(),
+});
+registerInternalUiTool('review_save_prefs', 'Save UI Preferences', 'App-only: persists paper zoom level, font, language, and Track Changes color preferences.', {
+  zoomPercent: z.number().min(60).max(200).optional(),
+  fontSerif: z.boolean().optional(),
+  markupTheme: z.enum(['word-red', 'red-blue']).optional(),
+  uiTheme: z.enum(['auto', 'light', 'dark']).optional(),
+  language: z.enum(['auto', 'zh-CN', 'en']).optional(),
+  latexCommentStyle: z.enum(['percent', 'todonotes']).optional(),
+  defaultExportComments: z.boolean().optional(),
+  defaultExportTrackChanges: z.boolean().optional(),
+});
+registerInternalUiTool('review_export', 'Export Reviewed Paper (App)', 'App-only: exports current Markdown paper to .docx or .tex with optional comments & Track Changes.', {
+  filePath: z.string(),
+  format: z.enum(['docx', 'latex']),
+  includeComments: z.boolean().optional(),
+  includeResolved: z.boolean().optional(),
+  includeTrackChanges: z.boolean().optional(),
+  latexCommentStyle: z.enum(['percent', 'todonotes']).optional(),
+  workspaceRoot: z.string().optional(),
+});
+
+// Capability negotiation after MCP initialize:
+// Disable all 17 app-only tools on non-UI hosts (Codex, bare DSH, generic CLIs) to avoid LLM context pollution!
+server.server.oninitialized = () => {
+  const clientCaps = server.server.getClientCapabilities();
+  const uiCap = getUiCapability(clientCaps);
+  const clientName = server.server.getClientVersion()?.name || '';
+
+  if (cliMode === 'mcp-app') {
+    useEmbeddedUi = true;
+  } else if (cliMode === 'browser') {
+    useEmbeddedUi = false;
+  } else {
+    useEmbeddedUi = Boolean(
+      uiCap?.mimeTypes?.includes(RESOURCE_MIME_TYPE) ||
+        KNOWN_EMBEDDED_UI_HOSTS_RE.test(clientName),
+    );
+  }
+
+  if (!useEmbeddedUi) {
+    for (const handle of appOnlyToolHandles) {
+      handle.disable();
+    }
+  }
+};
+
+async function main() {
+  if (cliServeMode) {
+    const resolved = resolveDefaultFileAndRoot(cliServeFile, process.cwd());
+    const res = await browserBridge.openOrNotify(
+      {
+        filePath: resolved.filePath,
+        workspaceRoot: resolved.workspaceRoot,
+        viewMode: 'all',
+      },
+      { autoOpenBrowser: !cliNoOpen },
+    );
+    console.log(`[md-review] Standalone reviewer running at: ${res.url}`);
+    if (resolved.filePath) {
+      console.log(`[md-review] Target file: ${resolved.filePath}`);
+    }
+    return;
+  }
+
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+main().catch((err) => {
+  console.error('[md-review] Fatal server error:', err);
+  process.exit(1);
+});

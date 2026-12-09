@@ -1,0 +1,130 @@
+<p align="center">
+  <img src="./assets/logo.svg" alt="MarkReview" width="84" height="84" />
+</p>
+
+<h1 align="center">MarkReview</h1>
+
+<p align="center">
+  <strong>Word-style academic Markdown live reviewer &amp; Track Changes editor for AI agents</strong><br/>
+  Antigravity · Cursor · ZCode · DSH (DeepSeek Harness) · Codex
+</p>
+
+<p align="center">
+  <a href="https://www.npmjs.com/package/markreview"><img src="https://img.shields.io/npm/v/markreview?color=2557d6" alt="npm version" /></a>
+  <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-Apps%20%2B%20Stdio-0f766e.svg" alt="MCP Apps + Stdio" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a.svg" alt="MIT License" /></a>
+</p>
+
+<p align="center">
+  <a href="./README.zh-CN.md">中文文档</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/preview-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/preview-light.png" />
+    <img src="./docs/preview-light.png" alt="MarkReview live preview with Track Changes and margin comments" width="100%" />
+  </picture>
+</p>
+
+---
+
+## Why MarkReview?
+
+Most Markdown review MCP tools only provide a read-only preview for `PLAN.md`. **MarkReview** (`npx -y markreview`) is crafted for **deep academic papers, technical specs, and bilingual (EN/CJK) long-form writing**:
+
+- **Obsidian / Typora-Style Single-Pane Live Preview** — CodeMirror 6 live rendering with offline **KaTeX** math (`$...$`, `$$...$$`, `\begin{align}`), GFM three-line tables, Pandoc/BibTeX `[@key]` citations, footnotes, high-DPI local figures (up to 10 MiB, supporting Markdown, Obsidian `![[img]]`, and `<img>`), YAML frontmatter card, and proportional **Word-style page zoom (`60%–200%`)**.
+- **Live Word Track Changes While Editing** — Edit prose directly on the rendered paper while deletions render in crimson strikethrough and insertions render in underline (classic Word red or red/blue theme) with left-margin change bars, per-hunk & bulk Accept/Reject, two-click confirmation, and automatic pre-reject history backups.
+- **Zero-Pollution Sidecar Comments** — Margin comments, reply threads, and baselines live cleanly in `<paper-dir>/.md-review/<file>.review.json`. Your source `.md` file and Git history stay 100% clean and shareable across every AI agent.
+- **Annotated Academic Export (`.docx` & `.tex`)**:
+  - **Microsoft Word (`.docx`)**: Genuine native Word review comments (`word/comments.xml`), **optional genuine native Word Track Changes (`<w:ins>` / `<w:del>` OOXML)**, three-line tables, figures, and auto-generated BibTeX References.
+  - **LaTeX (`.tex`)**: Auto-detects CJK (`ctexart`) vs English (`article`), `booktabs` tables, and **inline anchored review annotations** right beside matching paragraphs (either zero-package `% [MD-REVIEW]` comments or visible PDF `\todo[inline]{...}` boxes) plus optional Track Changes.
+- **Dual-Transport Multi-Host Architecture**:
+  - **MCP Apps hosts** (**Antigravity, Cursor, ZCode, DSH + `dsh-mcp-apps`**): Renders natively inside the host UI pane/inline frame with fullscreen toggle.
+  - **CLI / Non-UI hosts** (**Codex, bare DSH**): Automatically detects lack of `io.modelcontextprotocol/ui`, hides all 17 internal UI RPCs (exposing only 6 clean model tools — zero context pollution!), and opens a token-authenticated `127.0.0.1` local browser reviewer with SSE tab reuse and one-click **Copy Notes**.
+- **Bilingual UI (`English` / `中文`), Light/Dark/Auto Appearance & First-Run AI Onboarding** — Adapts to system locale and host theme (with 1-click toggles), and prompts your AI agent once on first launch to configure language, markup colors, export defaults, and check `python-docx`.
+- **100% Offline & Secure** — Strict zero-network CSP (`connectDomains: []`, `resourceDomains: []`), UNC/SMB blocking, and `realpath` workspace containment.
+
+---
+
+## Quick Start (5 Clients)
+
+### 1. Cursor (`~/.cursor/mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "markreview": {
+      "command": "npx",
+      "args": ["-y", "markreview"]
+    }
+  }
+}
+```
+
+### 2. Codex (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.markreview]
+command = "npx"
+args = ["-y", "markreview", "--mode=browser"]
+```
+
+### 3. DSH / DeepSeek Harness (`cordis.yml`)
+
+```yaml
+markreview:
+  command: npx
+  args:
+    - -y
+    - markreview
+    - --mode=auto
+```
+
+### 4. ZCode
+
+Configure a stdio MCP server running `npx -y markreview`. ZCode natively renders `ui://md-review/app.html` via `@modelcontextprotocol/ext-apps`.
+
+### 5. Antigravity Plugin
+
+Copy or clone this repository into `~/.gemini/config/plugins/md-review/`, run `npm ci && npm run build`, and enable **MarkReview** in Antigravity's Plugins Manager.
+
+### Standalone Terminal Mode (No AI Client Required)
+
+```bash
+npx -y markreview --serve ./paper.md
+```
+
+---
+
+## MCP Tools Exposed to AI Agents (6 Clean Tools)
+
+| Tool | Purpose |
+|---|---|
+| `open_md_review` | Open/refresh a `.md` paper in the embedded MCP App pane or local browser reviewer |
+| `configure_md_review` | Read/save user preferences (language, theme, colors, export defaults, AI resolve habit) & check `python-docx` |
+| `get_review_comments` | Read sidecar comments & pending Track Changes summary without touching the `.md` file |
+| `save_review_baseline` | Snapshot current `.md` as Track Changes baseline before AI revisions |
+| `reply_review_comment` | Reply to a review comment thread (and optionally mark it resolved) |
+| `export_reviewed_paper` | Export `.docx` (native Word comments & optional Track Changes) or `.tex` (inline `%` / `\todo` notes & optional Track Changes) |
+
+---
+
+## Known Limitations
+
+- **Word (`.docx`) export** requires local Python 3 + `python-docx` (`pip install python-docx`). Equations inside `.docx` are currently exported as styled italic LaTeX notation rather than native Word OMML equations (planned for a future release).
+- **LaTeX `\todo` mode** adds `\usepackage{todonotes}` to the `.tex` preamble; use the default `% [MD-REVIEW]` style if your journal template restricts extra packages.
+
+---
+
+## Development
+
+```bash
+npm install
+npm run build
+npm test
+```
+
+## License
+
+[MIT](./LICENSE)

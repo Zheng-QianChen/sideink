@@ -1,0 +1,50 @@
+---
+name: md-review
+description: Open, review, revise, and export academic Markdown papers in MarkReview (embedded MCP App side pane on Antigravity/Cursor/ZCode/DSH-Apps, or local browser reviewer on Codex/CLI hosts) with Obsidian Live Preview, Word-style margin comments, live Track Changes (accept/reject), bilingual UI (zh/en), offline KaTeX math, clean sidecar storage, and annotated Word (.docx) / LaTeX (.tex) export. Use whenever the user asks to open a .md file for review/annotation, inspect or address review comments, show revisions/Track Changes, configure MarkReview preferences, or export a reviewed Markdown paper to Word (.docx) or LaTeX (.tex).
+---
+
+# MarkReview Workflow
+
+Use the `md-review` (MarkReview) MCP server tools to deliver a Word-style academic paper review loop across any MCP host (Antigravity, Cursor, ZCode, DSH, Codex).
+
+## First-Run Onboarding Protocol (IMPORTANT — Run Once!)
+
+When a tool response includes `needsOnboarding: true` (or `[MarkReview First-Run Onboarding]`), **proactively ask the user 4 quick setup questions once** (use a multiple-choice prompt if your host supports it, otherwise concise numbered questions):
+
+1. **UI Language**: Chinese (`zh-CN`), English (`en`), or Auto (`auto`).
+2. **Reading & Track Changes Style**: Classic Word Red (`word-red`) vs Red-Delete / Blue-Insert (`red-blue`), Serif vs Sans-Serif font, and Light/Dark/Auto theme.
+3. **Export Annotation Defaults**:
+   - Word (`.docx`): include native Word comments (`defaultExportComments`) and/or native Word Track Changes (`defaultExportTrackChanges`)?
+   - LaTeX (`.tex`): inline `% [MD-REVIEW]` comments beside anchored paragraphs (`percent`) or visible PDF `\todo{}` margin/inline notes (`todonotes`)?
+4. **AI Revision Habit**: After you edit the paper based on comments, keep comments `open` for human verification (`aiResolveAfterEdit: false`, recommended) or mark them `resolved` automatically?
+
+Also mention whether `python-docx` is detected on the machine (if missing, show `pip install python-docx` for `.docx` export).
+Once the user replies (or asks to keep defaults), immediately call **`configure_md_review(..., markOnboarded: true)`** so onboarding is saved to `~/.md-review/state.json` and never interrupts again.
+
+## Key Tools
+
+- `open_md_review(filePath?, workspaceRoot?, viewMode?)` — Opens (or updates) a Markdown file in **MarkReview**. Renders inside the host UI on MCP Apps clients, or automatically opens/refreshes a local browser tab on CLI/text hosts (Codex, DSH).
+- `configure_md_review(...)` — Reads/persists user preferences (language, appearance theme, markup colors, font, zoom, export annotation defaults, AI resolve habit), checks `python-docx` availability, and completes first-run onboarding.
+- `get_review_comments(filePath, status?, limit?)` — Reads sidecar review comments (`open`, `resolved`, or `all`) plus current Track Changes summary without modifying the source `.md` file.
+- `save_review_baseline(filePath, label?)` — Snapshots the current `.md` file as the **Track Changes baseline** BEFORE revising so deletions and insertions render cleanly for per-hunk Accept/Reject.
+- `reply_review_comment(filePath, commentId, body, author?, resolve?)` — Adds an AI reply to a comment thread in the sidecar file (optionally marking it resolved).
+- `export_reviewed_paper(filePath, format, outputPath?, includeComments?, includeResolved?, includeTrackChanges?, latexCommentStyle?, workspaceRoot?)` — Exports the paper to Microsoft Word (`.docx` with native Word comments + optional native Word Track Changes `<w:ins>`/`<w:del>` + BibTeX References) or LaTeX (`.tex` with inline anchored `% [MD-REVIEW]` / `\todo{}` comments + optional Track Changes).
+
+## Standard Revision Loop (ALWAYS Follow!)
+
+When the user asks you to revise a paper based on comments in MarkReview (whether sent directly via `Send to AI` or pasted via `Copy Notes`):
+
+1. **Read the file & comments** — Call `get_review_comments` if comment details are not already in the prompt, and read the target `.md` file.
+2. **Preserve existing unreviewed baselines** — Check `pendingChangesCount` from `get_review_comments`:
+   - If `pendingChangesCount == 0`, call `save_review_baseline(filePath, "Before AI revision")` BEFORE editing so your changes appear as Track Changes.
+   - If `pendingChangesCount > 0`, do **NOT** overwrite the baseline (otherwise earlier unreviewed Track Changes would be hidden!).
+3. **Edit the `.md` file directly** using your host's native file-editing tool. Keep the `.md` file 100% clean — NEVER inject raw comment syntax into the paper prose.
+4. **Reply to each addressed comment** via `reply_review_comment` explaining briefly what you changed. Follow the user's saved `aiResolveAfterEdit` preference (default `resolve: false` so the user verifies first).
+5. **Sync the reviewer UI** — MarkReview automatically polls disk/sidecar changes every few seconds and syncs silently while preserving scroll position. Only call `open_md_review(filePath)` again if the user explicitly asked to open/reopen the reviewer.
+
+## Sidecar Storage Convention
+
+Comments, baselines, and automatic pre-reject backups live cleanly beside each Markdown file in:
+`<file-directory>/.md-review/<filename>.review.json`
+
+The source `.md` file remains 100% clean and shareable across Antigravity, Cursor, ZCode, DSH, and Codex.

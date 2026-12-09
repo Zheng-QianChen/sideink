@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="mrPaper" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F2EFE8"/>
+    </linearGradient>
+    <linearGradient id="mrCrimson" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#D91F3A"/>
+      <stop offset="100%" stop-color="#F43F5E"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#mrPaper)" stroke="#DDD8CE" stroke-width="2.5"/>
+  <path d="M32 92 V40 C32 35.5 37.5 33.5 41 37.5 L63 64.5" fill="none" stroke="#1E2430" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M95 58 V92" fill="none" stroke="#1E2430" stroke-width="13" stroke-linecap="round"/>
+  <path d="M63 64.5 L95 34.5" fill="none" stroke="url(#mrCrimson)" stroke-width="13" stroke-linecap="round"/>
+</svg>
