@@ -760,10 +760,11 @@ def export_docx(payload: Dict) -> Dict:
 
 
 def main():
-    raw = sys.stdin.read()
+    raw = sys.stdin.buffer.read().decode("utf-8")
     payload = json.loads(raw)
     result = export_docx(payload)
-    sys.stdout.write(json.dumps(result, ensure_ascii=False))
+    sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+    sys.stdout.buffer.flush()
 
 
 if __name__ == "__main__":

@@ -82,6 +82,7 @@ function runPythonJsonAsync(cmd: string, args: string[], inputJson: string, time
     const child = spawn(cmd, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
     });
     let stdout = '';
     let stderr = '';
@@ -123,6 +124,7 @@ export async function detectPythonDocxEnv(forceRefresh = false): Promise<PythonD
     process.platform === 'win32'
       ? [
           { cmd: 'py', args: ['-3.11', '-c', probeCode], label: 'py -3.11' },
+          { cmd: 'py', args: ['-3', '-c', probeCode], label: 'py -3' },
           { cmd: 'python', args: ['-c', probeCode], label: 'python' },
           { cmd: 'python3', args: ['-c', probeCode], label: 'python3' },
         ]
@@ -262,6 +264,7 @@ export async function exportPaperToDocx(
     process.platform === 'win32'
       ? [
           { cmd: 'py', args: ['-3.11', scriptPath] },
+          { cmd: 'py', args: ['-3', scriptPath] },
           { cmd: 'python', args: [scriptPath] },
           { cmd: 'python3', args: [scriptPath] },
         ]
@@ -270,7 +273,7 @@ export async function exportPaperToDocx(
           { cmd: 'python', args: [scriptPath] },
         ];
 
-  let lastErr: unknown = null;
+  const errors: string[] = [];
   for (const c of candidates) {
     try {
       const stdout = await runPythonJsonAsync(c.cmd, c.args, payload, 30000);
@@ -294,12 +297,13 @@ export async function exportPaperToDocx(
       if (/PermissionError|Permission denied|Errno 13/i.test(msg)) {
         throw new Error(`导出 Word (.docx) 失败：目标文件可能正在被 Microsoft Word 占用，请先关闭后重试。(${outPath})`);
       }
-      lastErr = err;
+      errors.push(`${c.cmd}: ${msg}`);
     }
   }
   const envInfo = await detectPythonDocxEnv(true);
+  const meaningfulErr = errors.find((e) => !/ENOENT|exited with code 9009/i.test(e)) || errors[errors.length - 1] || 'unknown error';
   throw new Error(
-    `导出 Word (.docx) 失败：需要安装 python-docx（请运行 \`${envInfo.installHint}\`）。原始错误：${String(lastErr)}`,
+    `导出 Word (.docx) 失败：需要安装 python-docx（请运行 \`${envInfo.installHint}\`）。原始错误：${meaningfulErr}`,
   );
 }
 

@@ -6,7 +6,7 @@
   "author": "Zheng-QianChen",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Zheng-QianChen/markreview.git"
+    "url": "git+https://github.com/Zheng-QianChen/markreview.git"
   },
   "homepage": "https://github.com/Zheng-QianChen/markreview#readme",
   "bugs": {
@@ -33,8 +33,8 @@
     "node": ">=20.0.0"
   },
   "bin": {
-    "markreview": "./dist/server.mjs",
-    "markreview-mcp": "./dist/server.mjs"
+    "markreview": "dist/server.mjs",
+    "markreview-mcp": "dist/server.mjs"
   },
   "files": [
     "dist/server.mjs",
