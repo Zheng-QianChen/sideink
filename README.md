@@ -31,11 +31,19 @@
 
 ## Why MarkReview?
 
-Most Markdown review MCP tools only provide a read-only preview for `PLAN.md`. **MarkReview** (`npx -y markreview`) is crafted for **deep academic papers, technical specs, and bilingual (EN/CJK) long-form writing**:
+Most Markdown review MCP tools only provide a read-only preview for `PLAN.md`. **MarkReview** (`npx -y markreview`, **zero runtime dependencies** for ~2s cold start) is crafted for **deep academic papers, technical specs, and bilingual (EN/CJK) long-form writing**:
 
-- **Obsidian / Typora-Style Single-Pane Live Preview** — CodeMirror 6 live rendering with offline **KaTeX** math (`$...$`, `$$...$$`, `\begin{align}`), GFM three-line tables, Pandoc/BibTeX `[@key]` citations, footnotes, high-DPI local figures (up to 10 MiB, supporting Markdown, Obsidian `![[img]]`, and `<img>`), YAML frontmatter card, and proportional **Word-style page zoom (`60%–200%`)**.
-- **Live Word Track Changes While Editing** — Edit prose directly on the rendered paper while deletions render in crimson strikethrough and insertions render in underline (classic Word red or red/blue theme) with left-margin change bars, per-hunk & bulk Accept/Reject, two-click confirmation, and automatic pre-reject history backups.
-- **Zero-Pollution Sidecar Comments** — Margin comments, reply threads, and baselines live cleanly in `<paper-dir>/.md-review/<file>.review.json`. Your source `.md` file and Git history stay 100% clean and shareable across every AI agent.
+| Capability | MarkReview | Raw Git Diff | Plan-Review MCPs | Word / Overleaf |
+|---|:---:|:---:|:---:|:---:|
+| Direct AI agent loop (`MCP`) | ✅ 5 hosts | ✅ | ✅ | ❌ |
+| Live-rendered Markdown + offline KaTeX math | ✅ | ❌ | Partial | ✅ |
+| Word-style live Track Changes (per-hunk Accept/Reject) | ✅ | ❌ | ❌ | ✅ |
+| Zero-pollution sidecar comments (`.md` stays clean) | ✅ | ❌ | ✅ | ❌ |
+| Export `.docx` (native comments + OOXML Track Changes) & `.tex` | ✅ | ❌ | ❌ | Partial |
+| 100% offline, zero CDN, zero runtime npm deps | ✅ | ✅ | Varies | ❌ |
+
+- **Obsidian / Typora-Style Single-Pane Live Preview** — CodeMirror 6 live rendering with offline **KaTeX** math (`$...$`, `$$...$$`, `\begin{align}`), horizontally scrollable academic three-line tables, Pandoc/BibTeX `[@key]` citations, footnotes, high-DPI local figures (up to 10 MiB, supporting Markdown, Obsidian `![[img]]`, and `<img>`), YAML frontmatter card, **Outline TOC** (`Ctrl+Shift+O`, with scroll-spy, section filter, and comment/change dots), **Find & Replace** (`Ctrl+F` / `Ctrl+H`, Case/Word/Regex + undoable Track Changes), and proportional **Word-style page zoom (`60%–200%`)**.
+- **Word-Style Paragraph-Aligned Comments & Tombstone Pins** — Margin comments align right beside their paragraphs with **live dashed SVG connector lines** (toggleable between `Follow` and compact `List` modes). Even when commented text is completely deleted, 4-tier prefix/suffix anchor recovery keeps an inline tombstone pin right at the original spot with its connector line intact. All comments and baselines live cleanly in `<paper-dir>/.md-review/<file>.review.json`.
 - **Annotated Academic Export (`.docx` & `.tex`)**:
   - **Microsoft Word (`.docx`)**: Genuine native Word review comments (`word/comments.xml`), **optional genuine native Word Track Changes (`<w:ins>` / `<w:del>` OOXML)**, three-line tables, figures, and auto-generated BibTeX References.
   - **LaTeX (`.tex`)**: Auto-detects CJK (`ctexart`) vs English (`article`), `booktabs` tables, and **inline anchored review annotations** right beside matching paragraphs (either zero-package `% [MD-REVIEW]` comments or visible PDF `\todo[inline]{...}` boxes) plus optional Track Changes.
@@ -50,6 +58,16 @@ Most Markdown review MCP tools only provide a read-only preview for `PLAN.md`. *
 ## Quick Start (5 Clients)
 
 ### 1. Cursor (`~/.cursor/mcp.json`)
+
+<a href="https://cursor.com/en/install-mcp?name=markreview&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIm1hcmtyZXZpZXciXX0%3D">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://cursor.com/deeplink/mcp-install-light.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://cursor.com/deeplink/mcp-install-dark.svg" />
+    <img src="https://cursor.com/deeplink/mcp-install-dark.svg" alt="Add MarkReview MCP server to Cursor" height="32" />
+  </picture>
+</a>
+
+Or add manually to `~/.cursor/mcp.json`:
 
 ```json
 {

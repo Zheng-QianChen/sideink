@@ -64,15 +64,27 @@ export interface LiveSelectionInfo {
   rect: DOMRect;
 }
 
+export interface ResolvedCommentAnchor {
+  kind: 'exact' | 'deleted';
+  from: number;
+  to: number;
+}
+
 export interface LiveEditorCallbacks {
   onDocChange: (newContent: string, revisions: RevisionHunk[], isComposing: boolean) => void;
   onCompositionEnd: (newContent: string, revisions: RevisionHunk[]) => void;
   onSelectionChange: (sel: LiveSelectionInfo | null) => void;
   onSaveShortcut: () => void;
   onCommentShortcut: () => void;
+  onFindShortcut?: (withReplace: boolean) => void;
+  onToggleTocShortcut?: () => void;
   onZoomShortcut?: (delta: 'in' | 'out' | 'reset') => void;
   onTocChange: (toc: LiveTocHeading[]) => void;
-  onAnchoredCommentsChange: (anchoredIds: Set<string>) => void;
+  onAnchoredCommentsChange: (
+    anchoredIds: Set<string>,
+    deletedPinIds: Set<string>,
+    anchorMap: Map<string, ResolvedCommentAnchor>,
+  ) => void;
   onActiveMathChange: (math: { expr: string; displayMode: boolean } | null) => void;
   onCommentClick: (commentId: string) => void;
   onRevisionClick: (revId: string, rect: DOMRect) => void;
@@ -80,6 +92,7 @@ export interface LiveEditorCallbacks {
 
 const setOverlayEffect = StateEffect.define<LiveOverlayConfig>();
 const setComposingEffect = StateEffect.define<boolean>();
+const setSearchEffect = StateEffect.define<{ matches: Array<{ from: number; to: number }>; activeIndex: number }>();
 
 const defaultOverlay: LiveOverlayConfig = {
   livePreview: true,
@@ -644,7 +657,181 @@ function findCommentRangeInMarkdown(
   return null;
 }
 
+class DeletedAnchorPinWidget extends WidgetType {
+  constructor(
+    readonly commentId: string,
+    readonly category: ReviewCommentUI['category'],
+    readonly quote: string,
+    readonly isActive: boolean,
+  ) {
+    super();
+  }
+  eq(other: DeletedAnchorPinWidget): boolean {
+    return (
+      other.commentId === this.commentId &&
+      other.category === this.category &&
+      other.isActive === this.isActive
+    );
+  }
+  toDOM(): HTMLElement {
+    const span = document.createElement('span');
+    span.className = `mdr-del-pin mdr-del-pin-${this.category}${this.isActive ? ' is-active' : ''}`;
+    span.dataset.commentId = this.commentId;
+    span.title = `原批注文字已删除：“${(this.quote || '').slice(0, 80)}”`;
+    span.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/></svg>';
+    return span;
+  }
+  ignoreEvent(): boolean {
+    return false;
+  }
+}
+
+export function resolveCommentAnchorInMarkdown(
+  docText: string,
+  comment: ReviewCommentUI,
+  revisions: RevisionHunk[] = [],
+): ResolvedCommentAnchor {
+  // Tier 1: Exact or markdown-stripped quote match
+  const exact = findCommentRangeInMarkdown(docText, comment);
+  if (exact) {
+    return { kind: 'exact', from: exact.from, to: exact.to };
+  }
+
+  // Tier 2: Active Track Changes deletion hunk containing the deleted quote
+  const q = (comment.quote || '').trim();
+  const plainQ = q.replace(/[*_`]/g, '').trim();
+  if (q && revisions.length > 0) {
+    for (const h of revisions) {
+      if (!h.oldText) continue;
+      if (h.oldText.includes(q) || (plainQ.length >= 2 && h.oldText.replace(/[*_`]/g, '').includes(plainQ))) {
+        const pos = Math.max(0, Math.min(h.newStart, docText.length));
+        return { kind: 'deleted', from: pos, to: pos };
+      }
+    }
+  }
+
+  // Compute approximate target offset from lineHint for tie-breaking
+  let hintPos = 0;
+  if (comment.lineHint && comment.lineHint > 1) {
+    let curLine = 1;
+    for (let i = 0; i < docText.length && curLine < comment.lineHint; i++) {
+      if (docText.charCodeAt(i) === 10) curLine++;
+      hintPos = i + 1;
+    }
+  }
+
+  const findClosest = (needle: string): number[] => {
+    const hits: number[] = [];
+    if (!needle) return hits;
+    let idx = 0;
+    while (idx < docText.length) {
+      const f = docText.indexOf(needle, idx);
+      if (f === -1) break;
+      hits.push(f);
+      idx = f + 1;
+    }
+    return hits;
+  };
+
+  // Tier 3: Prefix + Suffix stitch recovery (works even AFTER deletions are accepted / permanently gone!)
+  const pre = (comment.prefix || '').trim();
+  const suf = (comment.suffix || '').trim();
+  const preLens = [24, 16, 10, 6];
+  const sufLens = [24, 16, 10, 6];
+
+  let bestPairPos: number | null = null;
+  let bestPairDist = Infinity;
+
+  for (const pl of preLens) {
+    if (pre.length < Math.min(pl, 4)) continue;
+    const pNeedle = pre.slice(-pl);
+    const pHits = findClosest(pNeedle);
+    if (!pHits.length) continue;
+    for (const ph of pHits) {
+      const pEnd = ph + pNeedle.length;
+      for (const sl of sufLens) {
+        if (suf.length < Math.min(sl, 4)) continue;
+        const sNeedle = suf.slice(0, sl);
+        const sIdx = docText.indexOf(sNeedle, Math.max(0, pEnd - 4));
+        if (sIdx !== -1 && sIdx - pEnd <= 280) {
+          const dist = Math.abs(pEnd - hintPos);
+          if (dist < bestPairDist) {
+            bestPairDist = dist;
+            bestPairPos = pEnd;
+          }
+        }
+      }
+    }
+    if (bestPairPos !== null) {
+      return { kind: 'deleted', from: bestPairPos, to: bestPairPos };
+    }
+  }
+
+  for (const pl of preLens) {
+    if (pre.length < Math.min(pl, 5)) continue;
+    const pNeedle = pre.slice(-pl);
+    const hits = findClosest(pNeedle);
+    if (hits.length) {
+      const best = hits.reduce((a, b) => (Math.abs(a - hintPos) <= Math.abs(b - hintPos) ? a : b));
+      const pos = Math.min(docText.length, best + pNeedle.length);
+      return { kind: 'deleted', from: pos, to: pos };
+    }
+  }
+
+  for (const sl of sufLens) {
+    if (suf.length < Math.min(sl, 5)) continue;
+    const sNeedle = suf.slice(0, sl);
+    const hits = findClosest(sNeedle);
+    if (hits.length) {
+      const best = hits.reduce((a, b) => (Math.abs(a - hintPos) <= Math.abs(b - hintPos) ? a : b));
+      return { kind: 'deleted', from: best, to: best };
+    }
+  }
+
+  // Tier 4: Heading + lineHint fallback (even if the entire surrounding paragraph was deleted!)
+  if (comment.headingContext) {
+    const toc = extractTocFromText(docText);
+    const matchH = toc.find((h) => h.text.trim() === comment.headingContext.trim());
+    if (matchH) {
+      const pos = Math.max(0, Math.min(hintPos > matchH.pos ? hintPos : matchH.pos, docText.length));
+      return { kind: 'deleted', from: pos, to: pos };
+    }
+  }
+
+  const fallbackPos = Math.max(0, Math.min(hintPos, docText.length));
+  return { kind: 'deleted', from: fallbackPos, to: fallbackPos };
+}
+
 // ==================== StateFields (Synchronous Revision + Decoration Maintenance, IME-safe!) ====================
+
+const searchHighlightField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(value, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setSearchEffect)) {
+        const { matches, activeIndex } = e.value;
+        const len = tr.state.doc.length;
+        const ranges: Range<Decoration>[] = [];
+        for (let i = 0; i < matches.length; i++) {
+          const m = matches[i];
+          const from = Math.max(0, Math.min(m.from, len));
+          const to = Math.max(from, Math.min(m.to, len));
+          if (from < to) {
+            ranges.push(
+              Decoration.mark({
+                class: i === activeIndex ? 'cm-search-match cm-search-match-active' : 'cm-search-match',
+              }).range(from, to),
+            );
+          }
+        }
+        return Decoration.set(ranges, true);
+      }
+    }
+    return tr.docChanged ? value.map(tr.changes) : value;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
 
 const overlayField = StateField.define<LiveOverlayConfig>({
   create: () => defaultOverlay,
@@ -679,6 +866,8 @@ interface DecoFieldValue {
   decos: DecorationSet;
   revisions: RevisionHunk[];
   anchoredIds: Set<string>;
+  deletedPinIds: Set<string>;
+  anchorMap: Map<string, ResolvedCommentAnchor>;
   activeMath: { expr: string; displayMode: boolean } | null;
 }
 
@@ -695,6 +884,8 @@ function buildDecorations(state: EditorState, revisions: RevisionHunk[]): DecoFi
   const fullText = doc.toString();
   const decos: Range<Decoration>[] = [];
   const anchoredIds = new Set<string>();
+  const deletedPinIds = new Set<string>();
+  const anchorMap = new Map<string, ResolvedCommentAnchor>();
   let activeMath: { expr: string; displayMode: boolean } | null = null;
 
   const replacedBlocks: Array<{ from: number; to: number }> = [];
@@ -730,14 +921,13 @@ function buildDecorations(state: EditorState, revisions: RevisionHunk[]): DecoFi
   const findInsertedHunkAt = (from: number, to: number): RevisionHunk | undefined =>
     activeRevisions.find((h) => h.newText && h.newStart <= from && to <= h.newEnd);
 
-  // Locate comment anchors
-  const commentRanges: Array<{ comment: ReviewCommentUI; from: number; to: number }> = [];
+  // Locate comment anchors (exact + deleted-text tombstone pin recovery!)
+  const resolvedComments: Array<{ comment: ReviewCommentUI; anchor: ResolvedCommentAnchor }> = [];
   const visibleComments = cfg.comments.filter((c) => cfg.showResolved || c.status === 'open');
   for (const c of visibleComments) {
-    const found = findCommentRangeInMarkdown(fullText, c);
-    if (found) {
-      commentRanges.push({ comment: c, ...found });
-    }
+    const anchor = resolveCommentAnchorInMarkdown(fullText, c, revisions);
+    resolvedComments.push({ comment: c, anchor });
+    anchorMap.set(c.id, anchor);
   }
 
   // ---- PHASE 1: Live Preview Block & Inline Decorations ----
@@ -1061,7 +1251,7 @@ function buildDecorations(state: EditorState, revisions: RevisionHunk[]): DecoFi
 
         if (!selectionTouches(state, f, t)) {
           const insHunk = findInsertedHunkAt(f, t);
-          const cHit = commentRanges.find((cr) => cr.from <= f && cr.to >= t);
+          const cHit = resolvedComments.find((rc) => rc.anchor.kind === 'exact' && rc.anchor.from <= f && rc.anchor.to >= t);
           const cCls = cHit
             ? `mdr-hl mdr-hl-${cHit.comment.category}${cHit.comment.status === 'resolved' ? ' mdr-hl-resolved' : ''}${cfg.activeCommentId === cHit.comment.id ? ' is-active' : ''}`
             : null;
@@ -1241,14 +1431,30 @@ function buildDecorations(state: EditorState, revisions: RevisionHunk[]): DecoFi
     }
   }
 
-  // ---- PHASE 3: LIVE Word Comment Highlight Overlay ----
-  for (const { comment, from, to } of commentRanges) {
-    const clampedFrom = Math.max(0, Math.min(from, doc.length));
-    const clampedTo = Math.max(clampedFrom, Math.min(to, doc.length));
-    if (clampedFrom >= clampedTo) continue;
-
-    // Mark as anchored even if currently inside a collapsed block (clicking card unfolds & scrolls to it)
+  // ---- PHASE 3: LIVE Word Comment Highlight + Deleted-Text Tombstone Pin Overlay ----
+  for (const { comment, anchor } of resolvedComments) {
+    const clampedFrom = Math.max(0, Math.min(anchor.from, doc.length));
+    const clampedTo = Math.max(clampedFrom, Math.min(anchor.to, doc.length));
     anchoredIds.add(comment.id);
+
+    if (anchor.kind === 'deleted' || clampedFrom >= clampedTo) {
+      deletedPinIds.add(comment.id);
+      if (!overlapsReplacedBlock(clampedFrom, clampedFrom)) {
+        decos.push(
+          Decoration.widget({
+            widget: new DeletedAnchorPinWidget(
+              comment.id,
+              comment.category,
+              comment.quote,
+              cfg.activeCommentId === comment.id,
+            ),
+            side: 0,
+          }).range(clampedFrom),
+        );
+      }
+      continue;
+    }
+
     if (overlapsReplacedBlock(clampedFrom, clampedTo)) continue;
 
     const cls =
@@ -1277,6 +1483,8 @@ function buildDecorations(state: EditorState, revisions: RevisionHunk[]): DecoFi
     decos: Decoration.set(decos, true),
     revisions,
     anchoredIds,
+    deletedPinIds,
+    anchorMap,
     activeMath,
   };
 }
@@ -1568,15 +1776,16 @@ export class LivePaperEditor {
         return;
       }
 
-      const hl = target.closest<HTMLElement>('.mdr-hl');
-      if (hl && hl.dataset.commentId && this.view.state.selection.main.empty) {
+      const hl = target.closest<HTMLElement>('.mdr-hl, .mdr-del-pin');
+      if (hl && hl.dataset.commentId && (hl.classList.contains('mdr-del-pin') || this.view.state.selection.main.empty)) {
         this.callbacks.onCommentClick(hl.dataset.commentId);
       }
     };
     this.view.dom.addEventListener('click', this.onDomClick);
 
     this.callbacks.onTocChange(extractTocFromText(initialContent));
-    this.callbacks.onAnchoredCommentsChange(this.view.state.field(liveDecoField).anchoredIds);
+    const initFv = this.view.state.field(liveDecoField);
+    this.callbacks.onAnchoredCommentsChange(initFv.anchoredIds, initFv.deletedPinIds, initFv.anchorMap);
   }
 
   private createEditorState(content: string, overlay: LiveOverlayConfig): EditorState {
@@ -1620,6 +1829,27 @@ export class LivePaperEditor {
           },
         },
         {
+          key: 'Mod-f',
+          run: () => {
+            this.callbacks.onFindShortcut?.(false);
+            return true;
+          },
+        },
+        {
+          key: 'Mod-h',
+          run: () => {
+            this.callbacks.onFindShortcut?.(true);
+            return true;
+          },
+        },
+        {
+          key: 'Mod-Shift-o',
+          run: () => {
+            this.callbacks.onToggleTocShortcut?.();
+            return true;
+          },
+        },
+        {
           key: 'Mod-=',
           run: () => {
             this.callbacks.onZoomShortcut?.('in');
@@ -1657,6 +1887,7 @@ export class LivePaperEditor {
       overlayField.init(() => overlay),
       composingField,
       liveDecoField,
+      searchHighlightField,
       EditorView.domEventHandlers({
         compositionstart: (_e, view) => {
           this.wasComposing = true;
@@ -1714,11 +1945,15 @@ export class LivePaperEditor {
           }
         }
 
-        // Sync anchored comments
-        const key = Array.from(decoVal.anchoredIds).sort().join(',');
+        // Sync anchored comments & deleted-text pins
+        const key =
+          Array.from(decoVal.anchorMap.entries())
+            .sort((a, b) => a[0].localeCompare(b[0]))
+            .map(([id, a]) => `${id}:${a.kind}:${a.from}`)
+            .join('|');
         if (key !== this.lastAnchorKey) {
           this.lastAnchorKey = key;
-          this.callbacks.onAnchoredCommentsChange(decoVal.anchoredIds);
+          this.callbacks.onAnchoredCommentsChange(decoVal.anchoredIds, decoVal.deletedPinIds, decoVal.anchorMap);
         }
 
         // Sync zero-layout-shift floating formula preview dock
@@ -1807,7 +2042,8 @@ export class LivePaperEditor {
         this.suppressDocChange = false;
       }
       this.callbacks.onTocChange(extractTocFromText(content));
-      this.callbacks.onAnchoredCommentsChange(this.view.state.field(liveDecoField).anchoredIds);
+      const fv = this.view.state.field(liveDecoField);
+      this.callbacks.onAnchoredCommentsChange(fv.anchoredIds, fv.deletedPinIds, fv.anchorMap);
       return;
     }
 
@@ -1861,14 +2097,58 @@ export class LivePaperEditor {
     this.scrollToPos(this.view.state.doc.line(clampedLine).from, center);
   }
 
-  scrollToComment(comment: ReviewCommentUI) {
-    const found = findCommentRangeInMarkdown(this.getContent(), comment);
-    if (found) {
-      this.scrollToPos(found.from, true);
-    } else if (comment.lineHint > 0) {
-      // Graceful fallback for orphaned anchors ("锚点已变"): jump to approximate original line!
-      this.scrollToLine(comment.lineHint, true);
+  getCommentAnchorMap(): Map<string, ResolvedCommentAnchor> {
+    return this.view.state.field(liveDecoField).anchorMap;
+  }
+
+  getSelectedText(): string {
+    const sel = this.view.state.selection.main;
+    if (sel.empty) return '';
+    return this.view.state.sliceDoc(sel.from, sel.to);
+  }
+
+  getPosDocTop(pos: number): number {
+    const clamped = Math.max(0, Math.min(pos, this.view.state.doc.length));
+    return this.view.lineBlockAt(clamped).top;
+  }
+
+  getPosViewportRect(pos: number): DOMRect | null {
+    const clamped = Math.max(0, Math.min(pos, this.view.state.doc.length));
+    const c = this.view.coordsAtPos(clamped);
+    if (!c) return null;
+    return new DOMRect(c.left, c.top, Math.max(2, c.right - c.left), Math.max(14, c.bottom - c.top));
+  }
+
+  setSearchMatches(matches: Array<{ from: number; to: number }>, activeIndex: number, scrollToActive = false) {
+    const effects: StateEffect<unknown>[] = [setSearchEffect.of({ matches, activeIndex })];
+    const active = activeIndex >= 0 && activeIndex < matches.length ? matches[activeIndex] : null;
+    if (scrollToActive && active) {
+      const clampedFrom = Math.max(0, Math.min(active.from, this.view.state.doc.length));
+      effects.push(EditorView.scrollIntoView(clampedFrom, { y: 'center', yMargin: 48 }));
     }
+    this.view.dispatch({ effects });
+  }
+
+  replaceRange(from: number, to: number, insert: string) {
+    if (this.overlay.readOnly) return;
+    const len = this.view.state.doc.length;
+    const f = Math.max(0, Math.min(from, len));
+    const t = Math.max(f, Math.min(to, len));
+    this.view.dispatch({
+      changes: { from: f, to: t, insert },
+      selection: { anchor: f, head: f + insert.length },
+      scrollIntoView: true,
+    });
+  }
+
+  replaceAllRanges(changes: Array<{ from: number; to: number; insert: string }>) {
+    if (this.overlay.readOnly || changes.length === 0) return;
+    this.view.dispatch({ changes });
+  }
+
+  scrollToComment(comment: ReviewCommentUI) {
+    const resolved = resolveCommentAnchorInMarkdown(this.getContent(), comment, this.getRevisions());
+    this.scrollToPos(resolved.from, true);
   }
 
   scrollToRevision(revId: string) {

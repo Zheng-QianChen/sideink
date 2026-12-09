@@ -9,7 +9,9 @@ import { computeRevisions } from '../shared/diff-engine.js';
 import {
   annotateRevisionBlocks,
   applyCommentHighlights,
+  applySearchHighlightsInContainer,
   buildTrackChangesMarkdown,
+  clearSearchHighlightsInContainer,
   renderAcademicMarkdown,
   type BibEntryUI,
   type ReviewCommentUI,
@@ -18,8 +20,10 @@ import {
 import {
   LivePaperEditor,
   extractTocFromText,
+  resolveCommentAnchorInMarkdown,
   type LiveOverlayConfig,
   type LiveTocHeading,
+  type ResolvedCommentAnchor,
 } from './live-editor.js';
 import { getDict, resolveUiLanguage, type LangPref, type ResolvedLang } from './i18n.js';
 
@@ -123,7 +127,7 @@ const isStandaloneBrowserMode = Boolean(bridgeConfig);
 const app = isStandaloneBrowserMode
   ? null
   : new App(
-      { name: 'MarkReview', version: '0.6.0' },
+      { name: 'MarkReview', version: '0.6.1' },
       { availableDisplayModes: ['inline', 'fullscreen'] },
       { autoResize: false },
     );
@@ -153,7 +157,24 @@ const state = {
   editingCommentId: null as string | null,
   selectedCommentIds: new Set<string>(),
   anchoredCommentIds: new Set<string>(),
+  deletedPinIds: new Set<string>(),
+  commentAnchorOrder: new Map<string, number>(),
   toc: [] as LiveTocHeading[],
+  tocFilter: '' as string,
+  activeTocId: null as string | null,
+  marginSync: true,
+  hoveredCardKey: null as string | null,
+  findOpen: false,
+  replaceOpen: false,
+  findQuery: '' as string,
+  replaceQuery: '' as string,
+  findCase: false,
+  findWord: false,
+  findRegex: false,
+  findMatches: [] as Array<{ from: number; to: number }>,
+  findActiveIdx: -1,
+  reviewSearchMarks: [] as HTMLElement[],
+  manualReviewScrollUntil: 0,
   draftContent: '' as string,
   liveRevisions: [] as RevisionHunkUI[],
   dirty: false,
@@ -194,6 +215,7 @@ let sidebarSyncTimer: number | null = null;
 let prefsSaveTimer: number | null = null;
 let pollIntervalId: number | null = null;
 let rejectConfirmTimer: number | null = null;
+let connectorRafId: number | null = null;
 let activeSavePromise: Promise<boolean> | null = null;
 let bridgeEventSource: EventSource | null = null;
 const inflightImageRequests = new Map<string, Promise<{ ok: boolean; dataUri?: string; reason?: string }>>();
@@ -253,12 +275,16 @@ function applyStaticI18n() {
   setTxt('conflictForceSaveBtn', d.conflictOverwrite);
   setTxt('conflictReloadBtn', d.conflictReload);
   setTxt('tocTitleText', d.tocTitle);
+  setTxt('tocBtnLabel', d.tocBtnLabel);
   setTxt('originalReadOnlyPill', d.readonlyPill);
   setTxt('toolbarHint', d.toolbarHint);
   setTxt('tabAllLabel', d.tabAllLabel);
   setTxt('tabCommentsLabel', d.tabCommentsLabel);
   setTxt('tabRevisionsLabel', d.tabRevisionsLabel);
   setTxt('showResolvedLabel', d.showResolved);
+  setTxt('marginSyncLabel', state.marginSync ? d.marginSyncFollow : d.marginSyncList);
+  setTxt('replaceOneBtn', d.btnReplace);
+  setTxt('replaceAllBtn', d.btnReplaceAll);
   setTxt('commentShortcutHintText', d.commentShortcutHint);
   setTxt('openComposerLabel', d.addCommentPill);
   setTxt('composerSidecarHintText', d.composerSidecarHint);
@@ -287,6 +313,22 @@ function applyStaticI18n() {
   if (citeInp) citeInp.placeholder = d.citeSearchPlaceholder;
   const compInp = document.getElementById('composerInput') as HTMLTextAreaElement | null;
   if (compInp) compInp.placeholder = d.composerPlaceholder;
+  const tocInp = document.getElementById('tocFilterInput') as HTMLInputElement | null;
+  if (tocInp) tocInp.placeholder = d.tocFilterPlaceholder;
+  const findInp = document.getElementById('findInput') as HTMLInputElement | null;
+  if (findInp) findInp.placeholder = d.findPlaceholder;
+  const repInp = document.getElementById('replaceInput') as HTMLInputElement | null;
+  if (repInp) repInp.placeholder = d.replacePlaceholder;
+  const findBtn = document.getElementById('openFindBtn');
+  if (findBtn) findBtn.title = d.findBtnTitle;
+  const syncBtn = document.getElementById('marginSyncToggleBtn');
+  if (syncBtn) syncBtn.title = d.marginSyncTitle;
+  const caseBtn = document.getElementById('findCaseBtn');
+  if (caseBtn) caseBtn.title = d.findCaseTitle;
+  const wordBtn = document.getElementById('findWordBtn');
+  if (wordBtn) wordBtn.title = d.findWordTitle;
+  const regexBtn = document.getElementById('findRegexBtn');
+  if (regexBtn) regexBtn.title = d.findRegexTitle;
 }
 
 function scheduleSaveUiPrefs() {
@@ -327,6 +369,7 @@ function applyZoom(nextPercent: number, options?: { persist?: boolean; toast?: b
     if (scroller.scrollTop > 0) {
       scroller.scrollTop = Math.round(ratio * maxAfter);
     }
+    scheduleMarginSyncAndConnectors(true);
   });
 
   if (options?.persist !== false) scheduleSaveUiPrefs();
@@ -594,6 +637,12 @@ function ensureLiveEditorMounted() {
     onCommentShortcut: () => {
       if (state.pendingSelection) openCommentComposer();
     },
+    onFindShortcut: (withReplace) => {
+      openFindBar(withReplace);
+    },
+    onToggleTocShortcut: () => {
+      $('toggleTocBtn').click();
+    },
     onZoomShortcut: (dir) => {
       if (dir === 'in') applyZoom(state.zoomPercent + 10, { toast: true });
       else if (dir === 'out') applyZoom(state.zoomPercent - 10, { toast: true });
@@ -603,9 +652,13 @@ function ensureLiveEditorMounted() {
       state.toc = toc;
       renderToc();
     },
-    onAnchoredCommentsChange: (anchored) => {
+    onAnchoredCommentsChange: (anchored, deletedPins, anchorMap) => {
       state.anchoredCommentIds = anchored;
+      state.deletedPinIds = deletedPins;
+      state.commentAnchorOrder = new Map(Array.from(anchorMap.entries()).map(([id, a]) => [id, a.from]));
+      renderToc();
       renderReviewSidebar();
+      scheduleMarginSyncAndConnectors();
     },
     onActiveMathChange: (math) => {
       renderActiveMathDock(math);
@@ -1193,12 +1246,15 @@ function renderPureReviewPaper() {
   const paperBody = $('paperBody');
   annotateRevisionBlocks(paperBody);
   hydratePendingImages(paperBody);
-  state.anchoredCommentIds = applyCommentHighlights(
+  const hlRes = applyCommentHighlights(
     paperBody,
     doc.comments || [],
     state.showResolved,
     state.activeCommentId,
   );
+  state.anchoredCommentIds = hlRes.anchoredIds;
+  state.deletedPinIds = hlRes.deletedPinIds;
+  state.commentAnchorOrder = hlRes.anchorOrder;
 
   if (state.activeRevId) {
     paperBody
@@ -1207,6 +1263,10 @@ function renderPureReviewPaper() {
   }
 
   scrollEl.scrollTop = prevScrollTop;
+  if (state.findOpen && state.findQuery) {
+    runFind({ scrollToActive: false });
+  }
+  scheduleMarginSyncAndConnectors();
 }
 
 function renderToc() {
@@ -1217,15 +1277,552 @@ function renderToc() {
     list.innerHTML = `<div class="empty-cards">${escapeHtml(t().tocEmpty)}</div>`;
     return;
   }
-  list.innerHTML = state.toc
-    .map(
-      (h) => `
-      <button class="toc-item lvl-${Math.min(h.level, 4)}" data-jump-sec="${escapeHtml(h.id)}" data-jump-pos="${h.pos}" title="${escapeHtml(h.text)}">
-        ${escapeHtml(h.text)}
+
+  const q = state.tocFilter.trim().toLowerCase();
+  const visibleComments = (state.doc?.comments || []).filter((c) => c.status === 'open');
+  const revisions = getEffectiveRevisions();
+  const docLen = getEffectiveContent().length;
+
+  const items: string[] = [];
+  for (let i = 0; i < state.toc.length; i++) {
+    const h = state.toc[i];
+    if (q && !h.text.toLowerCase().includes(q)) continue;
+    const secStart = h.pos;
+    const secEnd = i + 1 < state.toc.length ? state.toc[i + 1].pos : docLen + 1;
+    const hasComment = visibleComments.some((c) => {
+      const pos = state.commentAnchorOrder.get(c.id);
+      if (typeof pos === 'number' && state.editorMode !== 'review') {
+        return pos >= secStart && pos < secEnd;
+      }
+      return (c.headingContext || '').trim() === h.text.trim();
+    });
+    const hasRev = revisions.some((r) => r.newStart >= secStart && r.newStart < secEnd);
+    const isAct = state.activeTocId === h.id;
+    const dots =
+      hasComment || hasRev
+        ? `<span class="toc-item-dots">${hasComment ? '<span class="toc-dot comment" title="含批注"></span>' : ''}${hasRev ? '<span class="toc-dot rev" title="含待审修订"></span>' : ''}</span>`
+        : '';
+    items.push(`
+      <button class="toc-item lvl-${Math.min(h.level, 4)}${isAct ? ' is-active' : ''}" data-jump-sec="${escapeHtml(h.id)}" data-jump-pos="${h.pos}" title="${escapeHtml(h.text)}">
+        <span class="toc-item-text">${escapeHtml(h.text)}</span>
+        ${dots}
       </button>
-    `,
-    )
-    .join('');
+    `);
+  }
+
+  list.innerHTML = items.join('') || `<div class="empty-cards">${escapeHtml(t().findNoMatch)}</div>`;
+}
+
+function updateTocScrollSpy() {
+  if (!state.tocOpen || !state.toc.length) return;
+  let activeId: string | null = state.toc[0].id;
+
+  if (state.editorMode === 'review') {
+    const scroller = $('paperScroll');
+    const scTop = scroller.getBoundingClientRect().top;
+    const headings = Array.from(document.querySelectorAll<HTMLElement>('#paperBody .mdr-heading'));
+    for (const el of headings) {
+      if (el.getBoundingClientRect().top <= scTop + 110) {
+        activeId = el.id || activeId;
+      } else {
+        break;
+      }
+    }
+  } else if (liveEditor) {
+    const scroller = $('liveScroll');
+    const sheetOffset = $('liveEditorHost').offsetTop;
+    const threshold = scroller.scrollTop - sheetOffset + 96;
+    for (const h of state.toc) {
+      if (liveEditor.getPosDocTop(h.pos) <= threshold) {
+        activeId = h.id;
+      } else {
+        break;
+      }
+    }
+  }
+
+  if (activeId !== state.activeTocId) {
+    state.activeTocId = activeId;
+    const list = $('tocList');
+    list.querySelectorAll<HTMLElement>('.toc-item.is-active').forEach((el) => el.classList.remove('is-active'));
+    if (activeId) {
+      const target = list.querySelector<HTMLElement>(`[data-jump-sec="${CSS.escape(activeId)}"]`);
+      if (target) {
+        target.classList.add('is-active');
+        target.scrollIntoView({ block: 'nearest' });
+      }
+    }
+  }
+}
+
+// ==================== Find & Replace (Ctrl+F / Ctrl+H) ====================
+function buildFindRegex(): { regex: RegExp | null; invalid: boolean } {
+  if (!state.findQuery) return { regex: null, invalid: false };
+  const flags = state.findCase ? 'g' : 'gi';
+  try {
+    let source = state.findRegex
+      ? state.findQuery
+      : state.findQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (state.findWord) {
+      source = `\\b(?:${source})\\b`;
+    }
+    return { regex: new RegExp(source, flags), invalid: false };
+  } catch {
+    return { regex: null, invalid: true };
+  }
+}
+
+function updateFindBarUi(invalidRegex = false) {
+  const d = t();
+  const bar = $('findReplaceBar');
+  bar.classList.toggle('open', state.findOpen);
+  $('openFindBtn').classList.toggle('active', state.findOpen);
+  $('replaceRow').style.display = state.replaceOpen ? 'flex' : 'none';
+  $('toggleReplaceRowBtn').classList.toggle('expanded', state.replaceOpen);
+  $('findCaseBtn').classList.toggle('active', state.findCase);
+  $('findWordBtn').classList.toggle('active', state.findWord);
+  $('findRegexBtn').classList.toggle('active', state.findRegex);
+
+  const countEl = $('findCountLabel');
+  const total = state.editorMode === 'review' ? state.reviewSearchMarks.length : state.findMatches.length;
+  if (!state.findQuery) {
+    countEl.textContent = '0 / 0';
+    countEl.classList.remove('no-match');
+  } else if (invalidRegex || total === 0) {
+    countEl.textContent = invalidRegex ? 'Regex!' : d.findNoMatch;
+    countEl.classList.add('no-match');
+  } else {
+    countEl.textContent = `${state.findActiveIdx + 1} / ${total}`;
+    countEl.classList.remove('no-match');
+  }
+
+  const canReplace = state.editorMode !== 'review' && state.viewMode !== 'original' && total > 0;
+  ($('replaceOneBtn') as HTMLButtonElement).disabled = !canReplace;
+  ($('replaceAllBtn') as HTMLButtonElement).disabled = !canReplace;
+}
+
+function runFind(options?: { scrollToActive?: boolean; resetIndex?: boolean }) {
+  const { regex, invalid } = buildFindRegex();
+  if (!state.findOpen || !regex) {
+    state.findMatches = [];
+    state.findActiveIdx = -1;
+    state.reviewSearchMarks = [];
+    liveEditor?.setSearchMatches([], -1, false);
+    const pb = document.getElementById('paperBody');
+    if (pb) clearSearchHighlightsInContainer(pb);
+    updateFindBarUi(invalid);
+    return;
+  }
+
+  if (state.editorMode === 'review') {
+    const pb = document.getElementById('paperBody');
+    if (!pb) {
+      updateFindBarUi(false);
+      return;
+    }
+    const probe = applySearchHighlightsInContainer(pb, regex, 0);
+    const total = probe.length;
+    if (total === 0) {
+      state.findActiveIdx = -1;
+      state.reviewSearchMarks = [];
+      updateFindBarUi(false);
+      return;
+    }
+    const nextIdx = options?.resetIndex || state.findActiveIdx < 0 ? 0 : Math.min(state.findActiveIdx, total - 1);
+    state.findActiveIdx = nextIdx;
+    state.reviewSearchMarks = applySearchHighlightsInContainer(pb, regex, nextIdx);
+    if (options?.scrollToActive && state.reviewSearchMarks[nextIdx]) {
+      state.reviewSearchMarks[nextIdx].scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    updateFindBarUi(false);
+    return;
+  }
+
+  const text = getEffectiveContent();
+  const matches: Array<{ from: number; to: number }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(text)) !== null) {
+    if (m[0].length === 0) {
+      regex.lastIndex++;
+      continue;
+    }
+    matches.push({ from: m.index, to: m.index + m[0].length });
+    if (matches.length >= 2500) break;
+  }
+  state.findMatches = matches;
+  if (!matches.length) {
+    state.findActiveIdx = -1;
+  } else if (options?.resetIndex || state.findActiveIdx < 0) {
+    state.findActiveIdx = 0;
+  } else {
+    state.findActiveIdx = Math.min(state.findActiveIdx, matches.length - 1);
+  }
+  liveEditor?.setSearchMatches(matches, state.findActiveIdx, Boolean(options?.scrollToActive));
+  updateFindBarUi(false);
+}
+
+function stepFind(delta: number) {
+  const total = state.editorMode === 'review' ? state.reviewSearchMarks.length : state.findMatches.length;
+  if (total === 0) return;
+  state.findActiveIdx = (state.findActiveIdx + delta + total) % total;
+  if (state.editorMode === 'review') {
+    state.reviewSearchMarks.forEach((el, idx) => el.classList.toggle('is-active', idx === state.findActiveIdx));
+    state.reviewSearchMarks[state.findActiveIdx]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    updateFindBarUi(false);
+  } else {
+    liveEditor?.setSearchMatches(state.findMatches, state.findActiveIdx, true);
+    updateFindBarUi(false);
+  }
+}
+
+function openFindBar(withReplace: boolean) {
+  if (!state.doc || state.doc.empty) return;
+  state.findOpen = true;
+  if (withReplace) state.replaceOpen = true;
+  const selText =
+    state.editorMode === 'review'
+      ? (window.getSelection()?.toString() || '').trim()
+      : (liveEditor?.getSelectedText() || '').trim();
+  const inp = $('findInput') as HTMLInputElement;
+  if (selText && !selText.includes('\n') && selText.length <= 80) {
+    state.findQuery = selText;
+    inp.value = selText;
+  }
+  updateFindBarUi(false);
+  runFind({ scrollToActive: true, resetIndex: true });
+  inp.focus();
+  inp.select();
+}
+
+function closeFindBar() {
+  if (!state.findOpen) return;
+  state.findOpen = false;
+  state.findMatches = [];
+  state.findActiveIdx = -1;
+  state.reviewSearchMarks = [];
+  liveEditor?.setSearchMatches([], -1, false);
+  const pb = document.getElementById('paperBody');
+  if (pb) clearSearchHighlightsInContainer(pb);
+  updateFindBarUi(false);
+}
+
+function replaceCurrentMatch() {
+  if (state.editorMode === 'review' || state.viewMode === 'original') {
+    showToast(t().replaceReadOnlyTip);
+    return;
+  }
+  if (!liveEditor || state.findActiveIdx < 0 || state.findActiveIdx >= state.findMatches.length) return;
+  const target = state.findMatches[state.findActiveIdx];
+  const { regex } = buildFindRegex();
+  const original = getEffectiveContent().slice(target.from, target.to);
+  const insert = state.findRegex && regex ? original.replace(new RegExp(regex.source, state.findCase ? '' : 'i'), state.replaceQuery) : state.replaceQuery;
+  liveEditor.replaceRange(target.from, target.to, insert);
+  runFind({ scrollToActive: true, resetIndex: false });
+  showToast(t().replacedCountToast(1), 1500);
+}
+
+function replaceAllMatches() {
+  if (state.editorMode === 'review' || state.viewMode === 'original') {
+    showToast(t().replaceReadOnlyTip);
+    return;
+  }
+  if (!liveEditor || !state.findMatches.length) return;
+  const { regex } = buildFindRegex();
+  const text = getEffectiveContent();
+  const singleRe = state.findRegex && regex ? new RegExp(regex.source, state.findCase ? '' : 'i') : null;
+  const changes = state.findMatches.map((m) => ({
+    from: m.from,
+    to: m.to,
+    insert: singleRe ? text.slice(m.from, m.to).replace(singleRe, state.replaceQuery) : state.replaceQuery,
+  }));
+  const count = changes.length;
+  liveEditor.replaceAllRanges(changes);
+  runFind({ scrollToActive: false, resetIndex: true });
+  showToast(t().replacedCountToast(count), 2200);
+}
+
+// ==================== Word-Style Paragraph-Aligned Margin Sync & Dashed SVG Connectors ====================
+const CATEGORY_STROKE_COLORS: Record<CommentCategory, string> = {
+  revision: '#d97706',
+  polish: '#ea580c',
+  citation: '#0284c7',
+  question: '#9333ea',
+  praise: '#16a34a',
+};
+
+function getActivePaperScroller(): HTMLElement {
+  return state.editorMode === 'review' ? $('paperScroll') : $('liveScroll');
+}
+
+function getCardDocAnchorPos(cardEl: HTMLElement): number | null {
+  const cid = cardEl.dataset.commentCard;
+  if (cid) {
+    const pos = state.commentAnchorOrder.get(cid);
+    if (typeof pos === 'number') return pos;
+  }
+  const rid = cardEl.dataset.revCard;
+  if (rid) {
+    const rev = getEffectiveRevisions().find((r) => r.id === rid);
+    if (rev) return rev.newStart;
+  }
+  return null;
+}
+
+const CARD_CONNECTOR_OFFSET_Y = 22;
+
+function getLastElementClientRect(el: HTMLElement): DOMRect {
+  const rects = Array.from(el.getClientRects()).filter((q) => q.width > 0 || q.height > 0);
+  return rects.length > 0 ? rects[rects.length - 1] : el.getBoundingClientRect();
+}
+
+function getCardTargetDocY(cardEl: HTMLElement): number | null {
+  const scroller = getActivePaperScroller();
+  const scRect = scroller.getBoundingClientRect();
+  const cid = cardEl.dataset.commentCard;
+  const rid = cardEl.dataset.revCard;
+  const root = state.editorMode === 'review' ? document.getElementById('paperBody') : document.getElementById('liveEditorHost');
+
+  // 1. Prefer mounted DOM rect for pixel-exact alignment to the actual wrapped visual line
+  if (root) {
+    let anchorEl: HTMLElement | null = null;
+    if (cid) {
+      const els = Array.from(root.querySelectorAll<HTMLElement>(`[data-comment-id="${CSS.escape(cid)}"]`));
+      if (els.length > 0) anchorEl = els[els.length - 1];
+    } else if (rid) {
+      anchorEl = root.querySelector<HTMLElement>(`[data-rev-id="${CSS.escape(rid)}"]`);
+    }
+    if (anchorEl) {
+      const r = getLastElementClientRect(anchorEl);
+      if (r.width > 0 || r.height > 0) {
+        const drop = anchorEl.classList.contains('mdr-del-pin') ? 5.5 : 3;
+        return r.bottom + drop - scRect.top + scroller.scrollTop;
+      }
+    }
+  }
+
+  // 2. Fallback to CM6 virtual line block position when the anchor is scrolled off-screen
+  if (state.editorMode !== 'review' && liveEditor) {
+    const pos = getCardDocAnchorPos(cardEl);
+    if (pos !== null) {
+      const hostEl = $('liveEditorHost');
+      const hostTopInScroller = hostEl.getBoundingClientRect().top - scRect.top + scroller.scrollTop;
+      return hostTopInScroller + liveEditor.getPosDocTop(pos) + 26;
+    }
+  }
+  return null;
+}
+
+function layoutMarginSyncCards(preservedScrollTop?: number) {
+  const listEl = $('reviewList');
+  const shouldSync =
+    state.marginSync &&
+    state.reviewOpen &&
+    window.innerWidth > 920 &&
+    Boolean(state.doc && !state.doc.empty);
+
+  const canvas = listEl.querySelector<HTMLElement>('.review-sync-canvas');
+  if (!shouldSync || !canvas) {
+    listEl.classList.remove('is-margin-sync');
+    return;
+  }
+
+  const cards = Array.from(canvas.querySelectorAll<HTMLElement>('.review-card'));
+  if (!cards.length) {
+    listEl.classList.remove('is-margin-sync');
+    return;
+  }
+
+  listEl.classList.add('is-margin-sync');
+  const scroller = getActivePaperScroller();
+  const scRect = scroller.getBoundingClientRect();
+  const listRect = listEl.getBoundingClientRect();
+  // Account for vertical header offset between paper scroll viewport and review list viewport
+  const headerDelta = listRect.top - scRect.top;
+  const paperHeight = Math.max(scroller.scrollHeight, scroller.clientHeight);
+  let prevBottom = 6;
+
+  for (const card of cards) {
+    const rawY = getCardTargetDocY(card);
+    const desired =
+      rawY !== null ? Math.max(8, rawY - headerDelta - CARD_CONNECTOR_OFFSET_Y) : prevBottom + 10;
+    const placedY = Math.max(desired, prevBottom + 10);
+    card.style.top = `${Math.round(placedY)}px`;
+    const h = card.offsetHeight || 110;
+    prevBottom = placedY + h;
+  }
+
+  canvas.style.height = `${Math.max(paperHeight, prevBottom + 64)}px`;
+
+  // Keep review margin smoothly locked to paper scroll unless user is actively wheel-scrolling the margin
+  if (Date.now() >= state.manualReviewScrollUntil) {
+    listEl.scrollTop = scroller.scrollTop;
+  } else if (typeof preservedScrollTop === 'number') {
+    listEl.scrollTop = preservedScrollTop;
+  }
+}
+
+function getAnchorViewportPointForCard(
+  cardEl: HTMLElement,
+): { x: number; y: number; stemTopY?: number; isDeletedPin: boolean } | null {
+  const cid = cardEl.dataset.commentCard;
+  const rid = cardEl.dataset.revCard;
+  const root = state.editorMode === 'review' ? document.getElementById('paperBody') : document.getElementById('liveEditorHost');
+  if (!root) return null;
+
+  if (cid) {
+    const els = Array.from(root.querySelectorAll<HTMLElement>(`[data-comment-id="${CSS.escape(cid)}"]`));
+    if (els.length > 0) {
+      const el = els[els.length - 1];
+      const r = getLastElementClientRect(el);
+      if (r.width > 0 || r.height > 0) {
+        const isDel = el.classList.contains('mdr-del-pin');
+        return {
+          x: isDel ? r.left + r.width / 2 : r.right,
+          y: r.bottom + (isDel ? 5.5 : 3),
+          stemTopY: isDel ? r.bottom : r.bottom - 1,
+          isDeletedPin: isDel,
+        };
+      }
+    }
+    if (state.editorMode !== 'review' && liveEditor) {
+      const pos = state.commentAnchorOrder.get(cid);
+      if (typeof pos === 'number') {
+        const vr = liveEditor.getPosViewportRect(pos);
+        if (vr) {
+          return {
+            x: vr.right,
+            y: vr.bottom + 3,
+            stemTopY: vr.bottom,
+            isDeletedPin: state.deletedPinIds.has(cid),
+          };
+        }
+      }
+    }
+  }
+
+  if (rid) {
+    const el = root.querySelector<HTMLElement>(`[data-rev-id="${CSS.escape(rid)}"]`);
+    if (el) {
+      const r = getLastElementClientRect(el);
+      if (r.width > 0 || r.height > 0) {
+        return { x: r.right, y: r.bottom + 3, stemTopY: r.bottom - 1, isDeletedPin: false };
+      }
+    }
+  }
+  return null;
+}
+
+function drawMarginConnectors() {
+  const svg = document.getElementById('marginConnectorSvg') as SVGSVGElement | null;
+  if (!svg) return;
+
+  if (!state.reviewOpen || window.innerWidth <= 920 || !state.doc || state.doc.empty) {
+    svg.innerHTML = '';
+    return;
+  }
+
+  const wsRect = $('workspace').getBoundingClientRect();
+  const scroller = getActivePaperScroller();
+  const scRect = scroller.getBoundingClientRect();
+  const listEl = $('reviewList');
+  const listRect = listEl.getBoundingClientRect();
+  const sheetEl = state.editorMode === 'review' ? document.getElementById('paperSheet') : document.getElementById('livePaperSheet');
+  const paperRight = sheetEl ? sheetEl.getBoundingClientRect().right : scRect.right - 20;
+
+  const cards = Array.from(listEl.querySelectorAll<HTMLElement>('.review-card'));
+  const paths: string[] = [];
+
+  for (const card of cards) {
+    const cid = card.dataset.commentCard;
+    const rid = card.dataset.revCard;
+    const cardKey = cid ? `c:${cid}` : rid ? `r:${rid}` : '';
+    const isActive =
+      (cid && state.activeCommentId === cid) ||
+      (rid && state.activeRevId === rid) ||
+      (cardKey && state.hoveredCardKey === cardKey);
+
+    // Always draw connectors for comments; for revisions draw when active/hovered or in margin-sync with <= 12 cards
+    if (rid && !isActive && cards.length > 12) continue;
+
+    const cRect = card.getBoundingClientRect();
+    if (cRect.bottom < listRect.top || cRect.top > listRect.bottom) continue;
+
+    const anchorPt = getAnchorViewportPointForCard(card);
+    if (!anchorPt) continue;
+    if (anchorPt.y < scRect.top - 8 || anchorPt.y > scRect.bottom + 8) continue;
+
+    const x1 = Math.max(scRect.left, Math.min(anchorPt.x, listRect.left - 8)) - wsRect.left;
+    const y1 = anchorPt.y - wsRect.top;
+    const stemY = typeof anchorPt.stemTopY === 'number' ? anchorPt.stemTopY - wsRect.top : y1;
+    const x2 = cRect.left - wsRect.left;
+    const y2 = Math.max(listRect.top + 8, Math.min(cRect.top + CARD_CONNECTOR_OFFSET_Y, listRect.bottom - 8)) - wsRect.top;
+
+    if (x2 <= x1 + 6) continue;
+
+    let color = '#d97706';
+    if (cid) {
+      const cObj = state.doc.comments?.find((x) => x.id === cid);
+      color = anchorPt.isDeletedPin
+        ? '#be1e2d'
+        : CATEGORY_STROKE_COLORS[safeCategory(cObj?.category || 'revision')];
+    } else if (rid) {
+      color = card.classList.contains('rev-delete') ? '#be1e2d' : '#2557d6';
+    }
+
+    const elbowX = Math.max(x1 + 12, Math.min(x2 - 14, paperRight - wsRect.left + 8));
+    const dy = y2 - y1;
+    const r = Math.min(8, Math.abs(dy) / 2, Math.max(0, (x2 - elbowX) / 2));
+    // Start cleanly from bottom edge of anchor and glide through the inter-line gap so lines never strike across prose glyphs
+    const prefixMove =
+      Math.abs(y1 - stemY) > 1.2
+        ? `M ${x1.toFixed(1)} ${stemY.toFixed(1)} L ${x1.toFixed(1)} ${y1.toFixed(1)} `
+        : `M ${x1.toFixed(1)} ${y1.toFixed(1)} `;
+    let dPath: string;
+    if (Math.abs(dy) < 2) {
+      dPath = `${prefixMove}L ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    } else {
+      const sy = dy > 0 ? 1 : -1;
+      dPath =
+        `${prefixMove}` +
+        `L ${(elbowX - r).toFixed(1)} ${y1.toFixed(1)} ` +
+        `Q ${elbowX.toFixed(1)} ${y1.toFixed(1)} ${elbowX.toFixed(1)} ${(y1 + sy * r).toFixed(1)} ` +
+        `L ${elbowX.toFixed(1)} ${(y2 - sy * r).toFixed(1)} ` +
+        `Q ${elbowX.toFixed(1)} ${y2.toFixed(1)} ${(elbowX + r).toFixed(1)} ${y2.toFixed(1)} ` +
+        `L ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    }
+
+    const opacity = isActive ? '0.9' : '0.36';
+    const width = isActive ? '1.8' : '1.15';
+    const dash = isActive ? '5 3' : '3.5 3';
+    paths.push(
+      `<path d="${dPath}" fill="none" stroke="${color}" stroke-width="${width}" stroke-opacity="${opacity}" stroke-dasharray="${dash}" stroke-linecap="round" stroke-linejoin="round" />`,
+    );
+    if (isActive || anchorPt.isDeletedPin) {
+      paths.push(`<circle cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" r="${isActive ? '2.8' : '2.2'}" fill="${color}" fill-opacity="${isActive ? '0.95' : '0.65'}" />`);
+    }
+    if (isActive) {
+      paths.push(`<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.8" fill="${color}" fill-opacity="0.95" />`);
+    }
+  }
+
+  svg.innerHTML = paths.join('');
+}
+
+function scheduleMarginSyncAndConnectors(reLayout = false) {
+  if (connectorRafId !== null) window.cancelAnimationFrame(connectorRafId);
+  connectorRafId = window.requestAnimationFrame(() => {
+    connectorRafId = null;
+    if (reLayout) {
+      layoutMarginSyncCards();
+    } else if (state.marginSync && state.reviewOpen && window.innerWidth > 920) {
+      const listEl = $('reviewList');
+      if (listEl.classList.contains('is-margin-sync') && Date.now() >= state.manualReviewScrollUntil) {
+        listEl.scrollTop = getActivePaperScroller().scrollTop;
+      }
+    }
+    drawMarginConnectors();
+    updateTocScrollSpy();
+  });
 }
 
 function renderReviewSidebar(options?: { force?: boolean }) {
@@ -1262,7 +1859,11 @@ function renderReviewSidebar(options?: { force?: boolean }) {
     return;
   }
 
-  const cards: string[] = [];
+  const syncBtn = $('marginSyncToggleBtn');
+  syncBtn.classList.toggle('active', state.marginSync);
+  $('marginSyncLabel').textContent = state.marginSync ? d.marginSyncFollow : d.marginSyncList;
+
+  const entries: Array<{ sortPos: number; group: number; html: string }> = [];
 
   const ICO_CHECK = '<svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
   const ICO_X = '<svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
@@ -1271,16 +1872,24 @@ function renderReviewSidebar(options?: { force?: boolean }) {
   const ICO_TRASH = '<svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>';
 
   if (state.rightTab === 'all' || state.rightTab === 'comments') {
+    const curMd = getEffectiveContent();
     visibleComments.forEach((c) => {
       const safeCat = safeCategory(c.category);
       const cat = getCategoryMeta(safeCat);
       const isAct = state.activeCommentId === c.id;
       const isAnchored = state.anchoredCommentIds.has(c.id);
+      const isDeletedPin = state.deletedPinIds.has(c.id);
       const checked = state.selectedCommentIds.has(c.id);
       const isEditing = state.editingCommentId === c.id;
       const isReplying = state.replyingCommentId === c.id;
       const isAiAuthor = /ai|claude|gpt|gemini|codex|antigravity|cursor|assistant/i.test(c.author || '');
       const initial = (c.author || 'A').trim().slice(0, 1).toUpperCase();
+      let sortPos = state.commentAnchorOrder.get(c.id);
+      if (typeof sortPos !== 'number') {
+        const res = resolveCommentAnchorInMarkdown(curMd, c, revisions);
+        sortPos = res.from;
+        state.commentAnchorOrder.set(c.id, sortPos);
+      }
 
       const repliesHtml = c.replies.length
         ? `<div class="card-replies">${c.replies
@@ -1315,7 +1924,16 @@ function renderReviewSidebar(options?: { force?: boolean }) {
           </div>`
         : '';
 
-      cards.push(`
+      const pinBadgeHtml = isDeletedPin
+        ? `<span class="badge red" title="${escapeHtml(d.badgeDeletedPinTitle)}">${escapeHtml(d.badgeDeletedPin)}</span>`
+        : !isAnchored && c.status === 'open'
+          ? `<span class="badge red" title="${escapeHtml(d.badgeOrphanTitle)}">${escapeHtml(d.badgeOrphan)}</span>`
+          : '';
+
+      entries.push({
+        sortPos,
+        group: 0,
+        html: `
         <div class="review-card cat-${safeCat} ${c.status === 'resolved' ? 'is-resolved' : ''} ${isAct ? 'is-active' : ''}" data-comment-card="${escapeHtml(c.id)}">
           <div class="card-head">
             <input type="checkbox" data-select-comment="${escapeHtml(c.id)}" ${checked ? 'checked' : ''} />
@@ -1323,7 +1941,7 @@ function renderReviewSidebar(options?: { force?: boolean }) {
             <span class="card-author">${escapeHtml(c.author)}</span>
             <span class="badge ${cat.badge}"><span class="cat-dot cat-dot-${safeCat}"></span>${escapeHtml(cat.label)}</span>
             ${c.status === 'resolved' ? `<span class="badge green">${escapeHtml(d.badgeResolved)}</span>` : ''}
-            ${!isAnchored && c.status === 'open' ? `<span class="badge red" title="${escapeHtml(d.badgeOrphanTitle)}">${escapeHtml(d.badgeOrphan)}</span>` : ''}
+            ${pinBadgeHtml}
             <span class="card-time">${formatTime(c.createdAt)}</span>
           </div>
           <div class="card-quote">“${escapeHtml(c.quote)}”</div>
@@ -1339,7 +1957,8 @@ function renderReviewSidebar(options?: { force?: boolean }) {
             <button class="mini-btn danger-ghost" data-delete-comment="${escapeHtml(c.id)}" title="${escapeHtml(d.btnDelete)}">${ICO_TRASH}</button>
           </div>
         </div>
-      `);
+      `,
+      });
     });
   }
 
@@ -1347,7 +1966,10 @@ function renderReviewSidebar(options?: { force?: boolean }) {
     revisions.forEach((h, idx) => {
       const badgeCls = h.type === 'insert' ? 'blue' : h.type === 'delete' ? 'red' : 'purple';
       const isAct = state.activeRevId === h.id;
-      cards.push(`
+      entries.push({
+        sortPos: h.newStart,
+        group: 1,
+        html: `
         <div class="review-card rev-card ${h.type === 'delete' ? 'rev-delete' : ''} ${isAct ? 'is-active' : ''}" data-rev-card="${escapeHtml(h.id)}">
           <div class="card-head">
             <span class="badge ${badgeCls}">${escapeHtml(d.revBadge(idx + 1, h.type))}</span>
@@ -1362,19 +1984,34 @@ function renderReviewSidebar(options?: { force?: boolean }) {
             <button class="mini-btn reject" data-reject-hunk="${escapeHtml(h.id)}">${ICO_X}<span>${escapeHtml(d.btnReject)}</span></button>
           </div>
         </div>
-      `);
+      `,
+      });
     });
   }
 
-  if (!cards.length) {
+  if (state.marginSync) {
+    entries.sort((a, b) => a.sortPos - b.sortPos || a.group - b.group);
+  } else {
+    entries.sort((a, b) => a.group - b.group || a.sortPos - b.sortPos);
+  }
+
+  const prevListScroll = listEl.scrollTop;
+  if (!entries.length) {
+    listEl.classList.remove('is-margin-sync');
     listEl.innerHTML = `
       <div class="empty-cards">
         ${state.rightTab === 'revisions' ? d.emptyCardsNoRev : d.emptyCardsNoComment}
       </div>
     `;
+  } else if (state.marginSync && window.innerWidth > 920) {
+    listEl.innerHTML = `<div class="review-sync-canvas">${entries.map((e) => e.html).join('')}</div>`;
+    layoutMarginSyncCards(prevListScroll);
   } else {
-    listEl.innerHTML = cards.join('');
+    listEl.classList.remove('is-margin-sync');
+    listEl.innerHTML = entries.map((e) => e.html).join('');
+    listEl.scrollTop = prevListScroll;
   }
+  scheduleMarginSyncAndConnectors(true);
 }
 
 function renderStatusBar() {
@@ -1404,6 +2041,10 @@ function renderAll(options?: { resetHistory?: boolean; preserveSelection?: boole
   syncCenterView(options);
   renderReviewSidebar();
   renderStatusBar();
+  if (state.findOpen && state.findQuery) {
+    runFind({ scrollToActive: false });
+  }
+  scheduleMarginSyncAndConnectors(true);
 }
 
 function closeDropdowns(exceptId?: string) {
@@ -1529,8 +2170,20 @@ async function submitNewComment() {
 }
 
 function scrollCardIntoView(commentId: string) {
-  const card = document.querySelector<HTMLElement>(`[data-comment-card="${CSS.escape(commentId)}"]`);
-  if (card) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  layoutMarginSyncCards();
+  const listEl = $('reviewList');
+  const card = listEl.querySelector<HTMLElement>(`[data-comment-card="${CSS.escape(commentId)}"]`);
+  if (card) {
+    const listRect = listEl.getBoundingClientRect();
+    const cardRect = card.getBoundingClientRect();
+    const fullyVisible = cardRect.top >= listRect.top + 4 && cardRect.bottom <= listRect.bottom - 4;
+    if (!fullyVisible) {
+      state.manualReviewScrollUntil = Date.now() + 1400;
+      card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }
+  drawMarginConnectors();
+  window.setTimeout(() => drawMarginConnectors(), 180);
 }
 
 function stepRevision(delta: number) {
@@ -2052,14 +2705,20 @@ function wireEvents() {
     renderHeaderState();
     renderToc();
     renderReviewSidebar();
-    window.requestAnimationFrame(() => liveEditor?.requestMeasure());
+    window.requestAnimationFrame(() => {
+      liveEditor?.requestMeasure();
+      scheduleMarginSyncAndConnectors(true);
+    });
   });
 
   $('closeTocPaneBtn').addEventListener('click', () => {
     state.tocOpen = false;
     renderHeaderState();
     renderToc();
-    window.requestAnimationFrame(() => liveEditor?.requestMeasure());
+    window.requestAnimationFrame(() => {
+      liveEditor?.requestMeasure();
+      scheduleMarginSyncAndConnectors(true);
+    });
   });
 
   $('toggleReviewBtn').addEventListener('click', () => {
@@ -2068,14 +2727,20 @@ function wireEvents() {
     renderHeaderState();
     renderToc();
     renderReviewSidebar();
-    window.requestAnimationFrame(() => liveEditor?.requestMeasure());
+    window.requestAnimationFrame(() => {
+      liveEditor?.requestMeasure();
+      scheduleMarginSyncAndConnectors(true);
+    });
   });
 
   $('closeReviewPaneBtn').addEventListener('click', () => {
     state.reviewOpen = false;
     renderHeaderState();
     renderReviewSidebar();
-    window.requestAnimationFrame(() => liveEditor?.requestMeasure());
+    window.requestAnimationFrame(() => {
+      liveEditor?.requestMeasure();
+      scheduleMarginSyncAndConnectors(true);
+    });
   });
 
   $('drawerBackdrop').addEventListener('click', () => {
@@ -2087,18 +2752,136 @@ function wireEvents() {
     window.requestAnimationFrame(() => liveEditor?.requestMeasure());
   });
 
-  // Close detached floating popovers when scrolling
-  const hideFloatingOnScroll = () => {
+  // Close detached floating popovers & sync Word-style margin cards + SVG connectors + TOC scroll-spy
+  let scrollSettleTimer: number | null = null;
+  const onPaperScroll = () => {
     $('selectionPill').classList.remove('open');
     $('revPopover').classList.remove('open');
+    scheduleMarginSyncAndConnectors(false);
+    if (scrollSettleTimer) window.clearTimeout(scrollSettleTimer);
+    scrollSettleTimer = window.setTimeout(() => {
+      scrollSettleTimer = null;
+      scheduleMarginSyncAndConnectors(true);
+    }, 100);
   };
-  $('liveScroll').addEventListener('scroll', hideFloatingOnScroll, { passive: true });
-  $('paperScroll').addEventListener('scroll', hideFloatingOnScroll, { passive: true });
+  $('liveScroll').addEventListener('scroll', onPaperScroll, { passive: true });
+  $('paperScroll').addEventListener('scroll', onPaperScroll, { passive: true });
 
-  // Sync drawer backdrop on resize
+  // TOC filter input
+  $('tocFilterInput').addEventListener('input', (e) => {
+    state.tocFilter = (e.target as HTMLInputElement).value;
+    renderToc();
+  });
+
+  // Find & Replace Bar controls
+  $('openFindBtn').addEventListener('click', () => {
+    if (state.findOpen) closeFindBar();
+    else openFindBar(false);
+  });
+  $('toggleReplaceRowBtn').addEventListener('click', () => {
+    state.replaceOpen = !state.replaceOpen;
+    updateFindBarUi(false);
+    if (state.replaceOpen) ($('replaceInput') as HTMLInputElement).focus();
+  });
+  $('closeFindBtn').addEventListener('click', closeFindBar);
+  $('findInput').addEventListener('input', (e) => {
+    state.findQuery = (e.target as HTMLInputElement).value;
+    runFind({ scrollToActive: true, resetIndex: true });
+  });
+  $('findInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      stepFind(e.shiftKey ? -1 : 1);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeFindBar();
+    }
+  });
+  $('replaceInput').addEventListener('input', (e) => {
+    state.replaceQuery = (e.target as HTMLInputElement).value;
+  });
+  $('replaceInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (e.ctrlKey || e.metaKey) replaceAllMatches();
+      else replaceCurrentMatch();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeFindBar();
+    }
+  });
+  $('findCaseBtn').addEventListener('click', () => {
+    state.findCase = !state.findCase;
+    runFind({ scrollToActive: true, resetIndex: true });
+  });
+  $('findWordBtn').addEventListener('click', () => {
+    state.findWord = !state.findWord;
+    runFind({ scrollToActive: true, resetIndex: true });
+  });
+  $('findRegexBtn').addEventListener('click', () => {
+    state.findRegex = !state.findRegex;
+    runFind({ scrollToActive: true, resetIndex: true });
+  });
+  $('findPrevBtn').addEventListener('click', () => stepFind(-1));
+  $('findNextBtn').addEventListener('click', () => stepFind(1));
+  $('replaceOneBtn').addEventListener('click', replaceCurrentMatch);
+  $('replaceAllBtn').addEventListener('click', replaceAllMatches);
+
+  // Word-style Margin Sync toggle + manual wheel cooldown + hover connector emphasis
+  $('marginSyncToggleBtn').addEventListener('click', () => {
+    state.marginSync = !state.marginSync;
+    renderReviewSidebar({ force: true });
+  });
+  $('reviewList').addEventListener(
+    'wheel',
+    () => {
+      state.manualReviewScrollUntil = Date.now() + 2200;
+    },
+    { passive: true },
+  );
+  $('reviewList').addEventListener('scroll', () => drawMarginConnectors(), { passive: true });
+  $('reviewList').addEventListener('mouseover', (e) => {
+    const card = (e.target as HTMLElement).closest<HTMLElement>('.review-card');
+    const nextKey = card?.dataset.commentCard
+      ? `c:${card.dataset.commentCard}`
+      : card?.dataset.revCard
+        ? `r:${card.dataset.revCard}`
+        : null;
+    if (nextKey !== state.hoveredCardKey) {
+      state.hoveredCardKey = nextKey;
+      drawMarginConnectors();
+    }
+  });
+  $('reviewList').addEventListener('mouseleave', () => {
+    if (state.hoveredCardKey) {
+      state.hoveredCardKey = null;
+      drawMarginConnectors();
+    }
+  });
+
+  // Global keyboard shortcuts (Ctrl+F, Ctrl+H, Ctrl+Shift+O, Esc)
+  window.addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      openFindBar(false);
+    } else if (mod && !e.altKey && e.key.toLowerCase() === 'h') {
+      e.preventDefault();
+      openFindBar(true);
+    } else if (mod && e.shiftKey && e.key.toLowerCase() === 'o') {
+      e.preventDefault();
+      $('toggleTocBtn').click();
+    } else if (e.key === 'Escape' && state.findOpen) {
+      closeFindBar();
+    }
+  });
+
+  // Sync drawer backdrop, CM6 layout & margin connectors on resize
   window.addEventListener('resize', () => {
     syncDrawerBackdrop();
     liveEditor?.requestMeasure();
+    renderReviewSidebar();
+    scheduleMarginSyncAndConnectors(true);
   });
 
   // Fullscreen / Inline toggle (Cursor & MCP Apps hosts supporting fullscreen!)
@@ -2375,7 +3158,7 @@ function wireEvents() {
 
   $('paperScroll').addEventListener('click', (e) => {
     const target = e.target as HTMLElement;
-    const mark = target.closest<HTMLElement>('mark.mdr-hl');
+    const mark = target.closest<HTMLElement>('mark.mdr-hl, .mdr-del-pin');
     if (mark && mark.dataset.commentId) {
       state.activeCommentId = mark.dataset.commentId;
       state.activeRevId = null;
@@ -2384,10 +3167,13 @@ function wireEvents() {
       renderHeaderState();
       renderReviewSidebar();
       scrollCardIntoView(mark.dataset.commentId);
-      document.querySelectorAll('#paperBody mark.mdr-hl.is-active').forEach((el) => el.classList.remove('is-active'));
       document
-        .querySelectorAll(`#paperBody mark.mdr-hl[data-comment-id="${CSS.escape(mark.dataset.commentId)}"]`)
+        .querySelectorAll('#paperBody mark.mdr-hl.is-active, #paperBody .mdr-del-pin.is-active')
+        .forEach((el) => el.classList.remove('is-active'));
+      document
+        .querySelectorAll(`#paperBody [data-comment-id="${CSS.escape(mark.dataset.commentId)}"]`)
         .forEach((el) => el.classList.add('is-active'));
+      drawMarginConnectors();
       return;
     }
     const revEl = target.closest<HTMLElement>('.tc-del, .tc-ins');
@@ -2614,13 +3400,16 @@ function wireEvents() {
       const cid = commentCard.dataset.commentCard!;
       state.activeCommentId = cid;
       state.activeRevId = null;
+      state.manualReviewScrollUntil = 0;
       renderAll({ preserveSelection: true });
       if (state.editorMode === 'review') {
-        document.querySelector<HTMLElement>(`#paperBody mark[data-comment-id="${CSS.escape(cid)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        document.querySelector<HTMLElement>(`#paperBody [data-comment-id="${CSS.escape(cid)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       } else {
         const c = doc.comments?.find((x) => x.id === cid);
         if (c) liveEditor?.scrollToComment(c);
       }
+      window.requestAnimationFrame(() => scheduleMarginSyncAndConnectors(true));
+      window.setTimeout(() => scrollCardIntoView(cid), 200);
       return;
     }
 
@@ -2629,6 +3418,7 @@ function wireEvents() {
       const rid = revCard.dataset.revCard!;
       state.activeRevId = rid;
       state.activeCommentId = null;
+      state.manualReviewScrollUntil = 0;
       if (state.viewMode !== 'all') state.viewMode = 'all';
       renderAll({ preserveSelection: true });
       if (state.editorMode === 'review') {
@@ -2636,6 +3426,8 @@ function wireEvents() {
       } else {
         liveEditor?.scrollToRevision(rid);
       }
+      window.requestAnimationFrame(() => scheduleMarginSyncAndConnectors(true));
+      window.setTimeout(() => scheduleMarginSyncAndConnectors(true), 200);
     }
   });
 

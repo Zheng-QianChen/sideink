@@ -26,8 +26,9 @@
           </svg>
         </div>
 
-        <button class="btn icon-only ghost" id="toggleTocBtn" title="目录大纲 / Outline">
+        <button class="btn ghost toc-toggle-btn" id="toggleTocBtn" title="目录大纲 (Ctrl+Shift+O)">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/><path d="M5.5 8h1.5"/><path d="M5.5 12h1.5"/><path d="M5.5 16h1.5"/></svg>
+          <span class="toc-btn-lbl" id="tocBtnLabel">目录</span>
         </button>
 
         <div class="file-picker-wrap">
@@ -58,6 +59,10 @@
         </button>
 
         <div class="spacer"></div>
+
+        <button class="btn icon-only ghost" id="openFindBtn" title="查找与替换 (Ctrl+F / Ctrl+H)">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        </button>
 
         <!-- Options, Appearance, Baselines & Export Menu -->
         <div class="menu-anchor">
@@ -205,6 +210,10 @@
             <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </div>
+        <div class="toc-search-wrap">
+          <svg class="ico ico-xs ico-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="text" id="tocFilterInput" placeholder="筛选章节标题..." />
+        </div>
         <div class="toc-list" id="tocList"></div>
       </aside>
 
@@ -245,6 +254,41 @@
 
         <div class="paper-scroll" id="paperScroll" style="display:none;"></div>
 
+        <!-- Floating Find & Replace Bar (Ctrl+F / Ctrl+H) -->
+        <div class="find-bar" id="findReplaceBar" role="search">
+          <div class="find-row">
+            <button class="find-expand-btn" id="toggleReplaceRowBtn" title="展开/收起替换 (Ctrl+H)">
+              <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+            </button>
+            <div class="find-input-box">
+              <input type="text" id="findInput" placeholder="查找文本..." autocomplete="off" />
+              <div class="find-flags">
+                <button class="find-flag-btn" id="findCaseBtn" title="区分大小写">Aa</button>
+                <button class="find-flag-btn" id="findWordBtn" title="全词匹配">\b</button>
+                <button class="find-flag-btn" id="findRegexBtn" title="正则表达式">.*</button>
+              </div>
+            </div>
+            <span class="find-count" id="findCountLabel">0 / 0</span>
+            <button class="find-nav-btn" id="findPrevBtn" title="上一处 (Shift+Enter)">
+              <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>
+            </button>
+            <button class="find-nav-btn" id="findNextBtn" title="下一处 (Enter)">
+              <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <button class="find-nav-btn" id="closeFindBtn" title="关闭 (Esc)">
+              <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          </div>
+          <div class="find-row replace-row" id="replaceRow" style="display:none;">
+            <span class="find-expand-spacer"></span>
+            <div class="find-input-box">
+              <input type="text" id="replaceInput" placeholder="替换为..." autocomplete="off" />
+            </div>
+            <button class="btn find-act-btn" id="replaceOneBtn">替换</button>
+            <button class="btn find-act-btn" id="replaceAllBtn">全部替换</button>
+          </div>
+        </div>
+
         <!-- Zero-Layout-Shift Live KaTeX Preview Dock -->
         <div class="math-preview-dock" id="mathPreviewDock">
           <span class="math-preview-dock-tag">KaTeX</span>
@@ -274,13 +318,21 @@
             <input type="checkbox" id="showResolvedToggle" />
             <span id="showResolvedLabel">显示已解决</span>
           </label>
-          <span class="shortcut-chip">
-            <span id="commentShortcutHintText">划词批注</span>
-            <kbd>Ctrl+Alt+M</kbd>
-          </span>
+          <div class="review-filter-right">
+            <button class="sync-mode-btn active" id="marginSyncToggleBtn" title="切换 Word 风格随段对齐连线 / 紧凑列表">
+              <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h6"/><path d="M4 12h4"/><path d="M14 7h6"/><path d="M14 12h6"/><path d="M10 7c2 0 2 5 4 5"/></svg>
+              <span id="marginSyncLabel">随段</span>
+            </button>
+            <span class="shortcut-chip" title="划词批注快捷键">
+              <span id="commentShortcutHintText" style="display:none;">划词批注</span>
+              <kbd>Ctrl+Alt+M</kbd>
+            </span>
+          </div>
         </div>
         <div class="review-list" id="reviewList"></div>
       </aside>
+      <!-- Word-Style Dashed Margin Connector SVG Overlay -->
+      <svg class="margin-connectors" id="marginConnectorSvg" aria-hidden="true"></svg>
     </main>
 
     <footer class="statusbar">

@@ -29,11 +29,23 @@
 
 ---
 
+## 为什么需要 MarkReview？
+
+市面上的 Markdown 审阅 MCP 大多只针对 `PLAN.md` 提供只读预览；**MarkReview**（`npx -y markreview`，**零运行时依赖、冷启动仅约 2 秒**）专为**深度学术论文、技术方案与中英双语长文**打造：
+
+| 能力对比 | MarkReview | 原始 Git Diff | 普通 Plan 审阅 MCP | Word / Overleaf |
+|---|:---:|:---:|:---:|:---:|
+| AI 智能体直连闭环（MCP） | ✅ 全 5 端 | ✅ | ✅ | ❌ |
+| 纸面实时渲染 + 离线 KaTeX 公式 | ✅ | ❌ | 部分 | ✅ |
+| Word 风格实时修订（逐条接受/拒绝） | ✅ | ❌ | ❌ | ✅ |
+| 零污染原 `.md` 旁路批注 | ✅ | ❌ | ✅ | ❌ |
+| 导出带原生批注/修订的 `.docx` 与 `.tex` | ✅ | ❌ | ❌ | 部分 |
+| 100% 离线零外网 + 零运行时依赖秒启 | ✅ | ✅ | 不一 | ❌ |
+
 ## 核心特性
 
-- **Obsidian / Typora 式单栏实时渲染**：基于 CodeMirror 6，支持离线 **KaTeX** 公式（`$...$`、`$$...$$`、`\begin{align}`）、学术三线表、BibTeX `[@key]` 悬停引用、脚注、高 DPI 本地插图（最高 10 MiB，兼容 Markdown、Obsidian `![[img]]` 与 `<img>`）、YAML 论文头卡片及 **60%–200% Word 式等比页面缩放**。
-- **纸面直改 + Word 实时修订留痕**：直接在渲染稿上敲字改段，实时呈现红删线/下划线与左侧修订竖线（支持经典红与红蓝双配色），支持逐条/一键接受与拒绝（全拒带双击确认 + 自动存入历史快照防误删）。
-- **100% 零污染原 `.md` 旁路批注**：所有批注、回复与修订基线均存放在 `<论文目录>/.md-review/<文件名>.review.json`，不污染源码与 Git 历史，跨 5 个 AI 客户端无缝共享。
+- **Obsidian / Typora 式单栏实时渲染**：基于 CodeMirror 6，支持离线 **KaTeX** 公式、可横向滚动的学术三线表、BibTeX `[@key]` 悬停引用、脚注、高 DPI 本地插图、YAML 论文头卡片、**论文目录大纲**（`Ctrl+Shift+O`，滚动定位高亮 + 章节筛选 + 批注/修订角标）、**查找与替换**（`Ctrl+F` / `Ctrl+H`，大小写/全词/正则 + 联动修订留痕与一键撤销）及 **60%–200% Word 式等比缩放**。
+- **Word 风格随段批注连线 + 删文不断链**：右侧批注卡片支持按段落位置实时对齐并绘制**虚线连接器**（支持「随段 / 列表」一键切换）；**即使被批注的原文已被删除**，4 级前后文锚点恢复引擎也会在原位保留内联批注图钉与连线。所有批注、回复与修订基线均零污染存放在 `<论文目录>/.md-review/<文件名>.review.json`。
 - **中文 + LaTeX 深度打磨**：修复了公式下标 `_` 触发跨段斜体、CodeMirror 6 中文长段落段尾点击漂移、中文插句 Myers 偶发单字错配以及中文输入法（IME）组合输入卡顿等常见痛点。
 - **增强型学术导出（`.docx` 与 `.tex` 均支持批注与修订）**：
   - **Microsoft Word (`.docx`)**：原生 Word 批注（`word/comments.xml`）+ **可选原生 Word 修订留痕（OOXML `<w:ins>` / `<w:del>`，可在 Word/WPS 审阅栏逐条接受/拒绝）** + 三线表 + 自动生成 BibTeX 参考文献。
@@ -48,6 +60,16 @@
 ## 快速接入（全 5 端通用）
 
 ### 1. Cursor（`~/.cursor/mcp.json`）
+
+<a href="https://cursor.com/en/install-mcp?name=markreview&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIm1hcmtyZXZpZXciXX0%3D">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://cursor.com/deeplink/mcp-install-light.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://cursor.com/deeplink/mcp-install-dark.svg" />
+    <img src="https://cursor.com/deeplink/mcp-install-dark.svg" alt="一键添加 MarkReview 到 Cursor" height="32" />
+  </picture>
+</a>
+
+或手动添加到 `~/.cursor/mcp.json`：
 
 ```json
 {

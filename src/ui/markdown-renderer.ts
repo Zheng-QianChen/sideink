@@ -479,14 +479,83 @@ function findBestQuoteSpan(
   return null;
 }
 
+function findDeletedAnchorOffsetInPlainText(
+  fullText: string,
+  prefix: string,
+  suffix: string,
+): number | null {
+  const cleanPre = (prefix || '').replace(/\*{1,3}|`|(?<!\w)_{1,2}(?!\w)/g, '').trim();
+  const cleanSuf = (suffix || '').replace(/\*{1,3}|`|(?<!\w)_{1,2}(?!\w)/g, '').trim();
+
+  const preLens = [24, 16, 10, 6];
+  const sufLens = [24, 16, 10, 6];
+
+  let bestPreEnd: number | null = null;
+  let bestSufStart: number | null = null;
+
+  for (const pl of preLens) {
+    if (cleanPre.length < Math.min(pl, 5)) continue;
+    const needle = cleanPre.slice(-pl);
+    const idx = fullText.indexOf(needle);
+    if (idx !== -1) {
+      bestPreEnd = idx + needle.length;
+      for (const sl of sufLens) {
+        if (cleanSuf.length < Math.min(sl, 5)) continue;
+        const sNeedle = cleanSuf.slice(0, sl);
+        const sIdx = fullText.indexOf(sNeedle, Math.max(0, bestPreEnd - 4));
+        if (sIdx !== -1 && sIdx - bestPreEnd <= 280) {
+          return bestPreEnd;
+        }
+      }
+      break;
+    }
+  }
+
+  for (const sl of sufLens) {
+    if (cleanSuf.length < Math.min(sl, 5)) continue;
+    const sNeedle = cleanSuf.slice(0, sl);
+    const sIdx = fullText.indexOf(sNeedle);
+    if (sIdx !== -1) {
+      bestSufStart = sIdx;
+      break;
+    }
+  }
+
+  if (bestPreEnd !== null) return bestPreEnd;
+  if (bestSufStart !== null) return bestSufStart;
+  return null;
+}
+
+const DEL_PIN_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/></svg>';
+
+export interface ApplyCommentsResult {
+  anchoredIds: Set<string>;
+  deletedPinIds: Set<string>;
+  anchorOrder: Map<string, number>;
+}
+
 export function applyCommentHighlights(
   container: HTMLElement,
   comments: ReviewCommentUI[],
   showResolved: boolean,
   activeCommentId: string | null,
-): Set<string> {
-  const anchored = new Set<string>();
+): ApplyCommentsResult {
+  const anchoredIds = new Set<string>();
+  const deletedPinIds = new Set<string>();
+  const anchorOrder = new Map<string, number>();
   const visible = comments.filter((c) => showResolved || c.status === 'open');
+
+  const createDeletedPin = (comment: ReviewCommentUI): HTMLSpanElement => {
+    const pin = document.createElement('span');
+    pin.className =
+      `mdr-del-pin mdr-del-pin-${comment.category}` +
+      (activeCommentId === comment.id ? ' is-active' : '');
+    pin.dataset.commentId = comment.id;
+    pin.title = `原批注文字已删除：“${(comment.quote || '').slice(0, 80)}”`;
+    pin.innerHTML = DEL_PIN_SVG;
+    return pin;
+  };
 
   for (const comment of visible) {
     let { fullText, runs } = collectTextRuns(container, true);
@@ -495,43 +564,146 @@ export function applyCommentHighlights(
       ({ fullText, runs } = collectTextRuns(container, false));
       span = findBestQuoteSpan(fullText, comment.quote, comment.prefix, comment.suffix);
     }
-    if (!span) continue;
 
-    anchored.add(comment.id);
+    if (span) {
+      anchoredIds.add(comment.id);
+      anchorOrder.set(comment.id, span.start);
 
-    const intersecting = runs.filter((r) => r.end > span!.start && r.start < span!.end);
-    for (let i = intersecting.length - 1; i >= 0; i--) {
-      const run = intersecting[i];
-      const localStart = Math.max(0, span.start - run.start);
-      const localEnd = Math.min(run.end - run.start, span.end - run.start);
-      if (localStart >= localEnd) continue;
+      const intersecting = runs.filter((r) => r.end > span!.start && r.start < span!.end);
+      for (let i = intersecting.length - 1; i >= 0; i--) {
+        const run = intersecting[i];
+        const localStart = Math.max(0, span.start - run.start);
+        const localEnd = Math.min(run.end - run.start, span.end - run.start);
+        if (localStart >= localEnd) continue;
 
-      const textNode = run.node;
-      if (!textNode.parentNode) continue;
+        const textNode = run.node;
+        if (!textNode.parentNode) continue;
 
-      const fullVal = textNode.nodeValue || '';
-      const beforeText = fullVal.slice(0, localStart);
-      const matchText = fullVal.slice(localStart, localEnd);
-      const afterText = fullVal.slice(localEnd);
+        const fullVal = textNode.nodeValue || '';
+        const beforeText = fullVal.slice(0, localStart);
+        const matchText = fullVal.slice(localStart, localEnd);
+        const afterText = fullVal.slice(localEnd);
 
-      const frag = document.createDocumentFragment();
-      if (beforeText) frag.appendChild(document.createTextNode(beforeText));
+        const frag = document.createDocumentFragment();
+        if (beforeText) frag.appendChild(document.createTextNode(beforeText));
 
-      const mark = document.createElement('mark');
-      mark.className =
-        `mdr-hl mdr-hl-${comment.category}` +
-        (comment.status === 'resolved' ? ' mdr-hl-resolved' : '') +
-        (activeCommentId === comment.id ? ' is-active' : '');
-      mark.dataset.commentId = comment.id;
-      mark.textContent = matchText;
-      frag.appendChild(mark);
+        const mark = document.createElement('mark');
+        mark.className =
+          `mdr-hl mdr-hl-${comment.category}` +
+          (comment.status === 'resolved' ? ' mdr-hl-resolved' : '') +
+          (activeCommentId === comment.id ? ' is-active' : '');
+        mark.dataset.commentId = comment.id;
+        mark.textContent = matchText;
+        frag.appendChild(mark);
 
-      if (afterText) frag.appendChild(document.createTextNode(afterText));
-      textNode.parentNode.replaceChild(frag, textNode);
+        if (afterText) frag.appendChild(document.createTextNode(afterText));
+        textNode.parentNode.replaceChild(frag, textNode);
+      }
+      continue;
+    }
+
+    // Deleted-text anchor recovery: stitch prefix/suffix -> heading -> fallback block so connector NEVER breaks!
+    ({ fullText, runs } = collectTextRuns(container, true));
+    const delOff = findDeletedAnchorOffsetInPlainText(fullText, comment.prefix, comment.suffix);
+    let inserted = false;
+    if (delOff !== null && runs.length > 0) {
+      const targetRun = runs.find((r) => delOff >= r.start && delOff <= r.end) || runs[runs.length - 1];
+      if (targetRun?.node.parentNode) {
+        const localOff = Math.max(0, Math.min((targetRun.node.nodeValue || '').length, delOff - targetRun.start));
+        const val = targetRun.node.nodeValue || '';
+        const frag = document.createDocumentFragment();
+        if (localOff > 0) frag.appendChild(document.createTextNode(val.slice(0, localOff)));
+        frag.appendChild(createDeletedPin(comment));
+        if (localOff < val.length) frag.appendChild(document.createTextNode(val.slice(localOff)));
+        targetRun.node.parentNode.replaceChild(frag, targetRun.node);
+        anchoredIds.add(comment.id);
+        deletedPinIds.add(comment.id);
+        anchorOrder.set(comment.id, delOff);
+        inserted = true;
+      }
+    }
+
+    if (!inserted) {
+      let targetEl: HTMLElement | null = null;
+      if (comment.headingContext) {
+        const headings = Array.from(container.querySelectorAll<HTMLElement>('.mdr-heading'));
+        targetEl = headings.find((h) => (h.textContent || '').trim() === comment.headingContext.trim()) || null;
+      }
+      if (!targetEl) {
+        const blocks = Array.from(container.querySelectorAll<HTMLElement>('p, li, blockquote, h1, h2, h3, h4'));
+        if (blocks.length > 0) {
+          const idx = Math.max(0, Math.min(blocks.length - 1, Math.floor((comment.lineHint || 1) / 3)));
+          targetEl = blocks[idx];
+        }
+      }
+      if (targetEl) {
+        targetEl.appendChild(createDeletedPin(comment));
+        anchoredIds.add(comment.id);
+        deletedPinIds.add(comment.id);
+        anchorOrder.set(comment.id, Math.max(0, (comment.lineHint || 1) * 40));
+      }
     }
   }
 
-  return anchored;
+  return { anchoredIds, deletedPinIds, anchorOrder };
+}
+
+export function clearSearchHighlightsInContainer(container: HTMLElement): void {
+  const marks = Array.from(container.querySelectorAll<HTMLElement>('mark.mdr-search-hl'));
+  for (const m of marks) {
+    const parent = m.parentNode;
+    if (!parent) continue;
+    parent.replaceChild(document.createTextNode(m.textContent || ''), m);
+    parent.normalize();
+  }
+}
+
+export function applySearchHighlightsInContainer(
+  container: HTMLElement,
+  regex: RegExp | null,
+  activeIndex: number,
+): HTMLElement[] {
+  clearSearchHighlightsInContainer(container);
+  if (!regex) return [];
+
+  const { fullText, runs } = collectTextRuns(container, true);
+  const matches: Array<{ start: number; end: number }> = [];
+  const re = new RegExp(regex.source, regex.flags.includes('g') ? regex.flags : regex.flags + 'g');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(fullText)) !== null) {
+    if (m[0].length === 0) {
+      re.lastIndex++;
+      continue;
+    }
+    matches.push({ start: m.index, end: m.index + m[0].length });
+    if (matches.length >= 2000) break;
+  }
+  if (matches.length === 0) return [];
+
+  const createdByMatch: Array<HTMLElement | null> = new Array(matches.length).fill(null);
+
+  for (let mi = matches.length - 1; mi >= 0; mi--) {
+    const sp = matches[mi];
+    const intersecting = runs.filter((r) => r.end > sp.start && r.start < sp.end);
+    for (let ri = intersecting.length - 1; ri >= 0; ri--) {
+      const run = intersecting[ri];
+      const localStart = Math.max(0, sp.start - run.start);
+      const localEnd = Math.min(run.end - run.start, sp.end - run.start);
+      if (localStart >= localEnd || !run.node.parentNode) continue;
+      const val = run.node.nodeValue || '';
+      const frag = document.createDocumentFragment();
+      if (localStart > 0) frag.appendChild(document.createTextNode(val.slice(0, localStart)));
+      const mark = document.createElement('mark');
+      mark.className = `mdr-search-hl${mi === activeIndex ? ' is-active' : ''}`;
+      mark.textContent = val.slice(localStart, localEnd);
+      if (!createdByMatch[mi]) createdByMatch[mi] = mark;
+      frag.appendChild(mark);
+      if (localEnd < val.length) frag.appendChild(document.createTextNode(val.slice(localEnd)));
+      run.node.parentNode.replaceChild(frag, run.node);
+    }
+  }
+
+  return createdByMatch.filter((el): el is HTMLElement => Boolean(el));
 }
 
 export function annotateRevisionBlocks(container: HTMLElement): void {

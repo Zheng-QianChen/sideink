@@ -17,8 +17,15 @@ const DIST_HTML = path.join(REPO_ROOT, 'dist', 'app.html');
 {
   assert.ok(fs.existsSync(DIST_SERVER), 'dist/server.mjs missing — run `npm run build` first');
   assert.ok(fs.existsSync(DIST_HTML), 'dist/app.html missing — run `npm run build` first');
-  const srvHead = fs.readFileSync(DIST_SERVER, 'utf8').slice(0, 40);
-  assert.ok(srvHead.startsWith('#!/usr/bin/env node'), 'dist/server.mjs must start with node shebang');
+  const srvCode = fs.readFileSync(DIST_SERVER, 'utf8');
+  assert.ok(srvCode.slice(0, 40).startsWith('#!/usr/bin/env node'), 'dist/server.mjs must start with node shebang');
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  assert.equal(Object.keys(pkg.dependencies || {}).length, 0, 'package.json must have zero runtime dependencies for instant npx startup');
+  const srvImports = [...srvCode.matchAll(/^\s*import\s+[\s\S]*?from\s*["']([^"']+)["']/gm)].map((x) => x[1]);
+  assert.ok(
+    srvImports.every((spec) => spec.startsWith('node:')),
+    `dist/server.mjs must only import node:* built-ins; found: ${srvImports.join(', ')}`,
+  );
 
   const html = fs.readFileSync(DIST_HTML, 'utf8');
   const m = html.match(/<script>([\s\S]*?)<\/script>/);
@@ -27,7 +34,7 @@ const DIST_HTML = path.join(REPO_ROOT, 'dist', 'app.html');
   const nonScript = html.replace(/<script>[\s\S]*?<\/script>/, '');
   const hasExternalUrl = /https?:\/\/(?!www\.w3\.org\/2000\/svg)/i.test(nonScript);
   assert.equal(hasExternalUrl, false, 'dist/app.html must stay 100% offline with zero external CSS/HTML URLs');
-  console.log('[PASS] 0. Bundle syntax, CLI shebang & offline CSP invariants');
+  console.log('[PASS] 0. Bundle syntax, zero-dep runtime, CLI shebang & offline CSP invariants');
 }
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'md-review-mcp-test-'));

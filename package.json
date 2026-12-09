@@ -1,6 +1,6 @@
 {
   "name": "markreview",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "MarkReview — Word-style academic Markdown live reviewer & MCP App for AI agents (Antigravity, Cursor, Codex, ZCode, DSH): Obsidian Live Preview, live Track Changes, clean sidecar comments, offline KaTeX, and Word (.docx) / LaTeX (.tex) export with native annotations.",
   "license": "MIT",
   "author": "Zheng-QianChen",
@@ -54,7 +54,7 @@
     "sync:local": "node scripts/sync-local-plugin.mjs",
     "prepublishOnly": "npm run build && npm test"
   },
-  "dependencies": {
+  "devDependencies": {
     "@codemirror/commands": "^6.11.2",
     "@codemirror/lang-markdown": "^6.5.3",
     "@codemirror/language": "^6.13.1",
@@ -65,11 +65,9 @@
     "@modelcontextprotocol/ext-apps": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.12.0",
     "diff": "^7.0.0",
+    "esbuild": "^0.25.0",
     "katex": "^0.16.21",
     "marked": "^15.0.0",
     "zod": "^3.24.0"
-  },
-  "devDependencies": {
-    "esbuild": "^0.25.0"
   }
 }

@@ -53,7 +53,25 @@ export interface I18nDict {
   expTexTodo: string;
   expTexClean: string;
   tocTitle: string;
+  tocBtnLabel: string;
   tocEmpty: string;
+  tocFilterPlaceholder: string;
+  findBtnTitle: string;
+  findPlaceholder: string;
+  replacePlaceholder: string;
+  findNoMatch: string;
+  findCaseTitle: string;
+  findWordTitle: string;
+  findRegexTitle: string;
+  btnReplace: string;
+  btnReplaceAll: string;
+  replaceReadOnlyTip: string;
+  replacedCountToast: (n: number) => string;
+  marginSyncFollow: string;
+  marginSyncList: string;
+  marginSyncTitle: string;
+  badgeDeletedPin: string;
+  badgeDeletedPinTitle: string;
   toolbarMathInline: string;
   toolbarCite: string;
   toolbarTable: string;
@@ -166,7 +184,25 @@ const ZH: I18nDict = {
   expTexTodo: 'LaTeX (.tex) · 可见 \\todo 批注',
   expTexClean: 'LaTeX (.tex) · 纯净投稿稿',
   tocTitle: '论文目录',
+  tocBtnLabel: '目录',
   tocEmpty: '文档中未检测到章节标题',
+  tocFilterPlaceholder: '筛选章节标题...',
+  findBtnTitle: '查找与替换 (Ctrl+F / Ctrl+H)',
+  findPlaceholder: '查找文本...',
+  replacePlaceholder: '替换为...',
+  findNoMatch: '无匹配',
+  findCaseTitle: '区分大小写',
+  findWordTitle: '全词匹配',
+  findRegexTitle: '正则表达式',
+  btnReplace: '替换',
+  btnReplaceAll: '全部替换',
+  replaceReadOnlyTip: '当前为只读视图，请切换到「实时」或「源码」模式进行替换',
+  replacedCountToast: (n) => `已替换 ${n} 处匹配`,
+  marginSyncFollow: '随段',
+  marginSyncList: '列表',
+  marginSyncTitle: '切换 Word 风格随段对齐连线 / 紧凑列表',
+  badgeDeletedPin: '原文已删 · 已定位',
+  badgeDeletedPinTitle: '批注引用的原文已被删除，已自动钉在原段落位置并保持连线',
   toolbarMathInline: '公式',
   toolbarCite: '引用',
   toolbarTable: '三线表',
@@ -285,7 +321,25 @@ const EN: I18nDict = {
   expTexTodo: 'LaTeX (.tex) · Visible \\todo PDF Notes',
   expTexClean: 'LaTeX (.tex) · Clean Submission',
   tocTitle: 'Outline',
+  tocBtnLabel: 'Outline',
   tocEmpty: 'No headings detected in document',
+  tocFilterPlaceholder: 'Filter headings...',
+  findBtnTitle: 'Find & Replace (Ctrl+F / Ctrl+H)',
+  findPlaceholder: 'Find...',
+  replacePlaceholder: 'Replace with...',
+  findNoMatch: 'No matches',
+  findCaseTitle: 'Match case',
+  findWordTitle: 'Whole word',
+  findRegexTitle: 'Regular expression',
+  btnReplace: 'Replace',
+  btnReplaceAll: 'Replace All',
+  replaceReadOnlyTip: 'Read-only view — switch to Live or Source mode to replace text',
+  replacedCountToast: (n) => `Replaced ${n} occurrence${n === 1 ? '' : 's'}`,
+  marginSyncFollow: 'Follow',
+  marginSyncList: 'List',
+  marginSyncTitle: 'Toggle Word-style paragraph-aligned margin with connector lines vs compact list',
+  badgeDeletedPin: 'Deleted · Pinned',
+  badgeDeletedPinTitle: 'Original quoted text was deleted — pinned at its original paragraph location with connector line',
   toolbarMathInline: 'Math',
   toolbarCite: 'Cite',
   toolbarTable: 'Table',

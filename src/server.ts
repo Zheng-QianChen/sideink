@@ -517,7 +517,7 @@ process.on('SIGTERM', () => {
 
 const server = new McpServer({
   name: 'markreview',
-  version: '0.6.0',
+  version: '0.6.1',
 });
 
 async function buildFirstRunOnboardingHint(): Promise<{
