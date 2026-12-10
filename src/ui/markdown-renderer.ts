@@ -1,6 +1,12 @@
 import { marked } from 'marked';
 import katex from 'katex';
 import type { RevisionHunk } from '../shared/diff-engine.js';
+import {
+  buildAuthorColorMap,
+  normalizeAuthorName,
+  resolveCommentColorKey,
+  type CommentColorMode,
+} from './reviewer-colors.js';
 
 export type RevisionHunkUI = RevisionHunk;
 
@@ -608,16 +614,36 @@ export function applyCommentHighlights(
   comments: ReviewCommentUI[],
   showResolved: boolean,
   activeCommentId: string | null,
+  colorOptions?: {
+    mode?: CommentColorMode;
+    reviewerColors?: Record<string, string>;
+    authorFilter?: string | null;
+  },
 ): ApplyCommentsResult {
   const anchoredIds = new Set<string>();
   const deletedPinIds = new Set<string>();
   const anchorOrder = new Map<string, number>();
-  const visible = comments.filter((c) => showResolved || c.status === 'open');
+  const mode = colorOptions?.mode || 'author';
+  const customColors = colorOptions?.reviewerColors || {};
+  const authorFilter = colorOptions?.authorFilter || null;
+  const authorColorMap = buildAuthorColorMap(
+    comments.map((c) => c.author),
+    customColors,
+  );
+  const visible = comments.filter(
+    (c) =>
+      (showResolved || c.status === 'open') &&
+      (!authorFilter || normalizeAuthorName(c.author) === authorFilter),
+  );
+
+  const getColorKey = (comment: ReviewCommentUI) =>
+    resolveCommentColorKey(comment, mode, authorColorMap, customColors);
 
   const createDeletedPin = (comment: ReviewCommentUI): HTMLSpanElement => {
+    const colorKey = getColorKey(comment);
     const pin = document.createElement('span');
     pin.className =
-      `mdr-del-pin mdr-del-pin-${comment.category}` +
+      `mdr-del-pin mdr-del-rc-${colorKey}` +
       (activeCommentId === comment.id ? ' is-active' : '');
     pin.dataset.commentId = comment.id;
     pin.title = `原批注文字已删除：“${(comment.quote || '').slice(0, 80)}”`;
@@ -656,8 +682,9 @@ export function applyCommentHighlights(
         if (beforeText) frag.appendChild(document.createTextNode(beforeText));
 
         const mark = document.createElement('mark');
+        const colorKey = getColorKey(comment);
         mark.className =
-          `mdr-hl mdr-hl-${comment.category}` +
+          `mdr-hl mdr-rc-${colorKey}` +
           (comment.status === 'resolved' ? ' mdr-hl-resolved' : '') +
           (activeCommentId === comment.id ? ' is-active' : '');
         mark.dataset.commentId = comment.id;

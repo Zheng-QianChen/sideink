@@ -1,6 +1,6 @@
 {
   "name": "markreview",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "MarkReview — Word-style academic Markdown live reviewer & MCP App for AI agents (Antigravity, Cursor, Codex, ZCode, DSH): Obsidian Live Preview, live Track Changes, clean sidecar comments, offline KaTeX, and Word (.docx) / LaTeX (.tex) export with native annotations.",
   "license": "MIT",
   "author": "Zheng-QianChen",

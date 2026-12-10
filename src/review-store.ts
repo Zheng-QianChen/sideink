@@ -67,10 +67,15 @@ export type UiTheme = 'auto' | 'light' | 'dark';
 export type LatexCommentStyle = 'percent' | 'todonotes';
 export type WorkflowFocus = 'academic' | 'specs' | 'general';
 
+export type CommentColorMode = 'author' | 'category';
+
 export interface UiPrefs {
   zoomPercent: number;
   fontSerif: boolean;
   showLineNumbers: boolean;
+  commentColorMode: CommentColorMode;
+  reviewerColors: Record<string, string>;
+  currentAuthor: string;
   markupTheme: 'word-red' | 'red-blue';
   uiTheme: UiTheme;
   language: UiLanguage;
@@ -247,6 +252,9 @@ const DEFAULT_UI_PREFS: UiPrefs = {
   zoomPercent: 100,
   fontSerif: true,
   showLineNumbers: true,
+  commentColorMode: 'author',
+  reviewerColors: {},
+  currentAuthor: '',
   markupTheme: 'word-red',
   uiTheme: 'auto',
   language: 'auto',
@@ -267,10 +275,25 @@ function sanitizeUiPrefs(raw: unknown): UiPrefs {
   const workflowFocus: WorkflowFocus =
     obj.workflowFocus === 'specs' || obj.workflowFocus === 'general' ? obj.workflowFocus : 'academic';
   const latexCommentStyle: LatexCommentStyle = obj.latexCommentStyle === 'todonotes' ? 'todonotes' : 'percent';
+  const commentColorMode: CommentColorMode = obj.commentColorMode === 'category' ? 'category' : 'author';
+  const validColorKeys = new Set(['blue', 'amber', 'purple', 'emerald', 'rose', 'orange', 'teal', 'indigo']);
+  const reviewerColors: Record<string, string> = {};
+  if (obj.reviewerColors && typeof obj.reviewerColors === 'object') {
+    for (const [k, v] of Object.entries(obj.reviewerColors)) {
+      const cleanAuthor = String(k || '').trim().slice(0, 40);
+      if (cleanAuthor && typeof v === 'string' && validColorKeys.has(v)) {
+        reviewerColors[cleanAuthor] = v;
+      }
+    }
+  }
+  const currentAuthor = typeof obj.currentAuthor === 'string' ? obj.currentAuthor.trim().slice(0, 40) : '';
   return {
     zoomPercent: z,
     fontSerif: typeof obj.fontSerif === 'boolean' ? obj.fontSerif : true,
     showLineNumbers: typeof obj.showLineNumbers === 'boolean' ? obj.showLineNumbers : true,
+    commentColorMode,
+    reviewerColors,
+    currentAuthor,
     markupTheme: obj.markupTheme === 'red-blue' ? 'red-blue' : 'word-red',
     uiTheme,
     language,

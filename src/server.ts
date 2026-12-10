@@ -434,6 +434,13 @@ const uiHandlers: Record<string, UiHandlerFn> = {
       ...(typeof args.zoomPercent === 'number' ? { zoomPercent: args.zoomPercent } : {}),
       ...(typeof args.fontSerif === 'boolean' ? { fontSerif: args.fontSerif } : {}),
       ...(typeof args.showLineNumbers === 'boolean' ? { showLineNumbers: args.showLineNumbers } : {}),
+      ...(args.commentColorMode === 'author' || args.commentColorMode === 'category'
+        ? { commentColorMode: args.commentColorMode }
+        : {}),
+      ...(args.reviewerColors && typeof args.reviewerColors === 'object'
+        ? { reviewerColors: args.reviewerColors as Record<string, string> }
+        : {}),
+      ...(typeof args.currentAuthor === 'string' ? { currentAuthor: args.currentAuthor } : {}),
       ...(args.markupTheme === 'word-red' || args.markupTheme === 'red-blue' ? { markupTheme: args.markupTheme } : {}),
       ...(args.uiTheme === 'auto' || args.uiTheme === 'light' || args.uiTheme === 'dark' ? { uiTheme: args.uiTheme } : {}),
       ...(args.language === 'auto' || args.language === 'zh-CN' || args.language === 'en' ? { language: args.language } : {}),
@@ -518,7 +525,7 @@ process.on('SIGTERM', () => {
 
 const server = new McpServer({
   name: 'markreview',
-  version: '0.6.2',
+  version: '0.6.3',
 });
 
 async function buildFirstRunOnboardingHint(): Promise<{
@@ -848,6 +855,9 @@ server.registerTool(
       markupTheme: z.enum(['word-red', 'red-blue']).optional().describe('Track Changes color theme'),
       fontSerif: z.boolean().optional().describe('Use academic serif font'),
       showLineNumbers: z.boolean().optional().describe('Show subtle line numbers in the left paper margin'),
+      commentColorMode: z.enum(['author', 'category']).optional().describe('Color comments by reviewer (Word-style) or by category'),
+      reviewerColors: z.record(z.string(), z.string()).optional().describe('Custom color key per reviewer name'),
+      currentAuthor: z.string().optional().describe('Default reviewer name for new comments and replies'),
       zoomPercent: z.number().min(60).max(200).optional().describe('Default page zoom (60-200)'),
       workflowFocus: z.enum(['academic', 'specs', 'general']).optional().describe('Primary writing workflow'),
       defaultExportComments: z.boolean().optional().describe('Include comments by default on export'),
@@ -866,6 +876,9 @@ server.registerTool(
         ...(args.markupTheme !== undefined ? { markupTheme: args.markupTheme } : {}),
         ...(args.fontSerif !== undefined ? { fontSerif: args.fontSerif } : {}),
         ...(args.showLineNumbers !== undefined ? { showLineNumbers: args.showLineNumbers } : {}),
+        ...(args.commentColorMode !== undefined ? { commentColorMode: args.commentColorMode } : {}),
+        ...(args.reviewerColors !== undefined ? { reviewerColors: args.reviewerColors } : {}),
+        ...(args.currentAuthor !== undefined ? { currentAuthor: args.currentAuthor } : {}),
         ...(args.zoomPercent !== undefined ? { zoomPercent: args.zoomPercent } : {}),
         ...(args.workflowFocus !== undefined ? { workflowFocus: args.workflowFocus } : {}),
         ...(args.defaultExportComments !== undefined ? { defaultExportComments: args.defaultExportComments } : {}),
@@ -1069,10 +1082,13 @@ registerInternalUiTool('review_load_image', 'Load Local Paper Image On Demand', 
   imageSrc: z.string(),
   workspaceRoot: z.string().optional(),
 });
-registerInternalUiTool('review_save_prefs', 'Save UI Preferences', 'App-only: persists paper zoom level, font, line numbers, language, and Track Changes color preferences.', {
+registerInternalUiTool('review_save_prefs', 'Save UI Preferences', 'App-only: persists paper zoom level, font, line numbers, reviewer colors, language, and Track Changes color preferences.', {
   zoomPercent: z.number().min(60).max(200).optional(),
   fontSerif: z.boolean().optional(),
   showLineNumbers: z.boolean().optional(),
+  commentColorMode: z.enum(['author', 'category']).optional(),
+  reviewerColors: z.record(z.string(), z.string()).optional(),
+  currentAuthor: z.string().optional(),
   markupTheme: z.enum(['word-red', 'red-blue']).optional(),
   uiTheme: z.enum(['auto', 'light', 'dark']).optional(),
   language: z.enum(['auto', 'zh-CN', 'en']).optional(),

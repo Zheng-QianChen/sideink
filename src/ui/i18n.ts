@@ -39,6 +39,14 @@ export interface I18nDict {
   optMarkupTheme: string;
   optThemeRed: string;
   optThemeRedBlue: string;
+  optCommentColor: string;
+  optColorByAuthor: string;
+  optColorByCategory: string;
+  reviewerPickerTitle: (name: string) => string;
+  reviewerChipColorTip: string;
+  reviewerChipFilterTip: string;
+  composerAuthorLabel: string;
+  composerAuthorPlaceholder: string;
   optAutoSave: string;
   optOn: string;
   optOff: string;
@@ -173,6 +181,14 @@ const ZH: I18nDict = {
   optMarkupTheme: '修订配色',
   optThemeRed: '经典红',
   optThemeRedBlue: '红蓝对比',
+  optCommentColor: '批注配色',
+  optColorByAuthor: '按审阅人',
+  optColorByCategory: '按类型',
+  reviewerPickerTitle: (name) => `为「${name}」选色`,
+  reviewerChipColorTip: '点击色点切换该审阅人颜色',
+  reviewerChipFilterTip: '点击筛选该审阅人的批注（再点显示全部）',
+  composerAuthorLabel: '审阅人',
+  composerAuthorPlaceholder: '输入姓名（如：作者 / 导师 / 审稿人）',
   optAutoSave: '自动保存',
   optOn: '开',
   optOff: '关',
@@ -313,6 +329,14 @@ const EN: I18nDict = {
   optMarkupTheme: 'Markup Palette',
   optThemeRed: 'Word Red',
   optThemeRedBlue: 'Red / Blue',
+  optCommentColor: 'Comment Colors',
+  optColorByAuthor: 'By Reviewer',
+  optColorByCategory: 'By Category',
+  reviewerPickerTitle: (name) => `Color for ${name}`,
+  reviewerChipColorTip: 'Click dot to change reviewer color',
+  reviewerChipFilterTip: 'Click to filter by this reviewer (click again for all)',
+  composerAuthorLabel: 'Reviewer',
+  composerAuthorPlaceholder: 'Reviewer name (e.g. Author / Advisor)',
   optAutoSave: 'Auto-Save',
   optOn: 'On',
   optOff: 'Off',

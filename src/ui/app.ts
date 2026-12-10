@@ -26,6 +26,15 @@ import {
   type ResolvedCommentAnchor,
 } from './live-editor.js';
 import { getDict, resolveUiLanguage, type LangPref, type ResolvedLang } from './i18n.js';
+import {
+  REVIEWER_PALETTE,
+  buildAuthorColorMap,
+  getPaletteEntry,
+  normalizeAuthorName,
+  resolveCommentColorKey,
+  type CommentColorMode,
+  type ReviewerColorKey,
+} from './reviewer-colors.js';
 
 interface MarkdownFileItemUI {
   path: string;
@@ -47,6 +56,9 @@ interface UiPrefsUI {
   zoomPercent: number;
   fontSerif: boolean;
   showLineNumbers?: boolean;
+  commentColorMode?: CommentColorMode;
+  reviewerColors?: Record<string, string>;
+  currentAuthor?: string;
   markupTheme: 'word-red' | 'red-blue';
   uiTheme?: 'auto' | 'light' | 'dark';
   language?: LangPref;
@@ -128,7 +140,7 @@ const isStandaloneBrowserMode = Boolean(bridgeConfig);
 const app = isStandaloneBrowserMode
   ? null
   : new App(
-      { name: 'MarkReview', version: '0.6.2' },
+      { name: 'MarkReview', version: '0.6.3' },
       { availableDisplayModes: ['inline', 'fullscreen'] },
       { autoResize: false },
     );
@@ -151,6 +163,11 @@ const state = {
   showResolved: false,
   fontSerif: true,
   showLineNumbers: true,
+  commentColorMode: 'author' as CommentColorMode,
+  reviewerColors: {} as Record<string, string>,
+  currentAuthor: '' as string,
+  authorFilter: null as string | null,
+  colorPickerAuthor: null as string | null,
   cursorLine: 1,
   totalLines: 1,
   tocOpen: false,
@@ -265,6 +282,8 @@ function applyStaticI18n() {
   setTxt('fontOptLabel', d.optSerif);
   setTxt('lineNumbersOptLabel', d.optLineNumbers);
   setTxt('markupOptLabel', d.optMarkupTheme);
+  setTxt('commentColorOptLabel', d.optCommentColor);
+  setTxt('composerAuthorLabel', d.composerAuthorLabel);
   setTxt('autoSaveOptLabel', d.optAutoSave);
   setTxt('refreshOptLabel', d.optRefresh);
   setTxt('secBaselineTitle', d.secBaseline);
@@ -318,6 +337,8 @@ function applyStaticI18n() {
   if (citeInp) citeInp.placeholder = d.citeSearchPlaceholder;
   const compInp = document.getElementById('composerInput') as HTMLTextAreaElement | null;
   if (compInp) compInp.placeholder = d.composerPlaceholder;
+  const authInp = document.getElementById('composerAuthorInput') as HTMLInputElement | null;
+  if (authInp) authInp.placeholder = d.composerAuthorPlaceholder;
   const tocInp = document.getElementById('tocFilterInput') as HTMLInputElement | null;
   if (tocInp) tocInp.placeholder = d.tocFilterPlaceholder;
   const findInp = document.getElementById('findInput') as HTMLInputElement | null;
@@ -345,6 +366,9 @@ function scheduleSaveUiPrefs() {
       zoomPercent: state.zoomPercent,
       fontSerif: state.fontSerif,
       showLineNumbers: state.showLineNumbers,
+      commentColorMode: state.commentColorMode,
+      reviewerColors: state.reviewerColors,
+      currentAuthor: state.currentAuthor,
       markupTheme: state.markupTheme,
       uiTheme: state.uiTheme,
       language: state.languagePref,
@@ -556,6 +580,174 @@ function getEffectiveRevisions(): RevisionHunkUI[] {
   return state.doc.revisions || [];
 }
 
+function getCurrentAuthorName(): string {
+  return state.currentAuthor.trim() || t().authorSelf;
+}
+
+function getEffectiveAuthorColorMap(): Map<string, ReviewerColorKey> {
+  const authors = (state.doc?.comments || []).map((c) => c.author);
+  authors.push(getCurrentAuthorName());
+  return buildAuthorColorMap(authors, state.reviewerColors);
+}
+
+function getCommentColorKey(c: { author?: string; category?: string }): ReviewerColorKey {
+  return resolveCommentColorKey(c, state.commentColorMode, getEffectiveAuthorColorMap(), state.reviewerColors);
+}
+
+function isDarkThemeActive(): boolean {
+  return document.documentElement.getAttribute('data-theme') === 'dark';
+}
+
+function syncComposerAuthorDot() {
+  const inp = document.getElementById('composerAuthorInput') as HTMLInputElement | null;
+  const dot = document.getElementById('composerColorDotBtn');
+  if (!dot) return;
+  const name = normalizeAuthorName(inp?.value || getCurrentAuthorName());
+  const map = buildAuthorColorMap(
+    [...(state.doc?.comments || []).map((c) => c.author), name],
+    state.reviewerColors,
+  );
+  const key = resolveCommentColorKey({ author: name, category: state.composerCategory }, 'author', map, state.reviewerColors);
+  dot.className = `reviewer-dot-btn rc-${key}`;
+  dot.title = t().reviewerChipColorTip;
+}
+
+function closeReviewerColorPicker() {
+  state.colorPickerAuthor = null;
+  document.getElementById('reviewerColorPopover')?.classList.remove('open');
+}
+
+function openReviewerColorPicker(rawAuthor: string, anchorEl: HTMLElement) {
+  const author = normalizeAuthorName(rawAuthor);
+  state.colorPickerAuthor = author;
+  const pop = $('reviewerColorPopover');
+  const d = t();
+  $('reviewerColorPopoverTitle').textContent = d.reviewerPickerTitle(author);
+  const map = buildAuthorColorMap(
+    [...(state.doc?.comments || []).map((c) => c.author), author],
+    state.reviewerColors,
+  );
+  const currentKey = resolveCommentColorKey({ author }, 'author', map, state.reviewerColors);
+  const isZh = state.resolvedLang === 'zh-CN';
+  const CHECK_SVG =
+    '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+  $('reviewerSwatchGrid').innerHTML = REVIEWER_PALETTE.map(
+    (p) => `
+    <button type="button" class="color-swatch-item ${p.key === currentKey ? 'is-selected' : ''}" data-pick-swatch="${p.key}">
+      <span class="color-swatch-circle" style="background:${p.stroke};">${p.key === currentKey ? CHECK_SVG : ''}</span>
+      <span>${escapeHtml(isZh ? p.labelZh : p.labelEn)}</span>
+    </button>
+  `,
+  ).join('');
+  const rect = anchorEl.getBoundingClientRect();
+  const { x, y } = clampPopoverPosition(rect.left - 80, rect.bottom + 6, 210, 148);
+  pop.style.left = `${x}px`;
+  pop.style.top = `${y}px`;
+  pop.classList.add('open');
+}
+
+// ==================== Zero-Jump Source-Line Scroll Preservation Across Views ====================
+interface ViewportSourceAnchor {
+  line: number;
+  fraction: number;
+  fromViewMode: ViewMode;
+}
+
+function captureViewportSourceAnchor(): ViewportSourceAnchor {
+  if (state.editorMode !== 'review') {
+    const scroller = $('liveScroll');
+    const a = liveEditor ? liveEditor.getViewportTopAnchor(scroller) : { line: 1, fraction: 0 };
+    return { line: a.line, fraction: a.fraction, fromViewMode: state.viewMode };
+  }
+  const scroller = $('paperScroll');
+  if (scroller.scrollTop <= 8) return { line: 1, fraction: 0, fromViewMode: state.viewMode };
+  const scRect = scroller.getBoundingClientRect();
+  const blocks = Array.from(document.querySelectorAll<HTMLElement>('#paperBody [data-src-line]'));
+  for (const el of blocks) {
+    const r = el.getBoundingClientRect();
+    if (r.height === 0) continue;
+    if (r.bottom > scRect.top + 18) {
+      const line = Number(el.getAttribute('data-src-line')) || 1;
+      const fraction = r.height > 0 ? Math.max(0, Math.min(1, (scRect.top + 28 - r.top) / r.height)) : 0;
+      return { line, fraction, fromViewMode: state.viewMode };
+    }
+  }
+  return { line: 1, fraction: 0, fromViewMode: state.viewMode };
+}
+
+function mapSourceLineAcrossViewModes(line: number, fromMode: ViewMode, toMode: ViewMode): number {
+  const fromOrig = fromMode === 'original';
+  const toOrig = toMode === 'original';
+  if (fromOrig === toOrig || line <= 1) return line;
+  const revisions = getEffectiveRevisions();
+  if (!revisions.length) return line;
+  const curText = getEffectiveContent();
+  const baseText = state.doc?.baseline?.content ?? curText;
+  const countNl = (s: string) => {
+    let n = 0;
+    for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 10) n++;
+    return n;
+  };
+  let delta = 0;
+  for (const h of revisions) {
+    const hLine = fromOrig
+      ? countNl(baseText.slice(0, h.oldStart)) + 1
+      : countNl(curText.slice(0, h.newStart)) + 1;
+    if (hLine >= line) break;
+    const oldNl = countNl(h.oldText || '');
+    const newNl = countNl(h.newText || '');
+    delta += fromOrig ? newNl - oldNl : oldNl - newNl;
+  }
+  return Math.max(1, line + delta);
+}
+
+function restoreViewportSourceAnchor(anchor: ViewportSourceAnchor, targetViewMode: ViewMode) {
+  const targetLine = mapSourceLineAcrossViewModes(anchor.line, anchor.fromViewMode, targetViewMode);
+
+  const applyOnce = () => {
+    if (state.editorMode !== 'review') {
+      const scroller = $('liveScroll');
+      if (liveEditor) {
+        liveEditor.scrollToSourceAnchor(scroller, targetLine, anchor.fraction);
+      }
+      return;
+    }
+
+    const scroller = $('paperScroll');
+    if (targetLine <= 1 && anchor.fraction <= 0.02) {
+      scroller.scrollTop = 0;
+      return;
+    }
+    const scRect = scroller.getBoundingClientRect();
+    const blocks = Array.from(document.querySelectorAll<HTMLElement>('#paperBody [data-src-line]'))
+      .map((el) => ({ el, line: Number(el.getAttribute('data-src-line')) || 0 }))
+      .filter((b) => b.line > 0)
+      .sort((a, b) => a.line - b.line);
+    if (!blocks.length) return;
+
+    let chosen = blocks[0];
+    for (const b of blocks) {
+      if (b.line <= targetLine) chosen = b;
+      else break;
+    }
+    const r = chosen.el.getBoundingClientRect();
+    const docTop = r.top - scRect.top + scroller.scrollTop;
+    const offsetInBlock = chosen.line === targetLine ? anchor.fraction * r.height : 0;
+    scroller.scrollTop = Math.max(0, Math.round(docTop + offsetInBlock - 28));
+  };
+
+  liveEditor?.requestMeasure();
+  applyOnce();
+  // Re-apply on next animation frame after CM6 block widgets (images/tables/math) complete DOM measurement!
+  window.requestAnimationFrame(() => {
+    liveEditor?.requestMeasure();
+    window.requestAnimationFrame(() => {
+      applyOnce();
+      scheduleMarginSyncAndConnectors(true);
+    });
+  });
+}
+
 function buildOverlayConfig(): LiveOverlayConfig {
   const doc = state.doc;
   const isOriginal = state.viewMode === 'original';
@@ -570,6 +762,9 @@ function buildOverlayConfig(): LiveOverlayConfig {
     revisions: isOriginal ? [] : getEffectiveRevisions(),
     comments: doc?.comments || [],
     showResolved: state.showResolved,
+    commentColorMode: state.commentColorMode,
+    reviewerColors: state.reviewerColors,
+    authorFilter: state.authorFilter,
     activeCommentId: state.activeCommentId,
     activeRevId: state.activeRevId,
     bibliography: doc?.bibliography || {},
@@ -740,6 +935,15 @@ function applyFullDocumentPayload(payload: DocumentPayload, isFileSwitch: boolea
     state.fontSerif = payload.uiPrefs.fontSerif;
     if (typeof payload.uiPrefs.showLineNumbers === 'boolean') {
       state.showLineNumbers = payload.uiPrefs.showLineNumbers;
+    }
+    if (payload.uiPrefs.commentColorMode === 'author' || payload.uiPrefs.commentColorMode === 'category') {
+      state.commentColorMode = payload.uiPrefs.commentColorMode;
+    }
+    if (payload.uiPrefs.reviewerColors && typeof payload.uiPrefs.reviewerColors === 'object') {
+      state.reviewerColors = { ...payload.uiPrefs.reviewerColors };
+    }
+    if (typeof payload.uiPrefs.currentAuthor === 'string') {
+      state.currentAuthor = payload.uiPrefs.currentAuthor;
     }
     state.markupTheme = payload.uiPrefs.markupTheme;
     if (payload.uiPrefs.uiTheme) {
@@ -958,6 +1162,7 @@ function renderHeaderState() {
   $('uiThemeTag').textContent =
     state.uiTheme === 'light' ? d.optUiThemeLight : state.uiTheme === 'dark' ? d.optUiThemeDark : d.optUiThemeAuto;
   $('markupColorTag').textContent = state.markupTheme === 'word-red' ? d.optThemeRed : d.optThemeRedBlue;
+  $('commentColorModeTag').textContent = state.commentColorMode === 'author' ? d.optColorByAuthor : d.optColorByCategory;
   $('fontStateTag').textContent = state.fontSerif ? d.optSerifOn : d.optSerifOff;
   $('lineNumbersTag').textContent = state.showLineNumbers ? d.optOn : d.optOff;
   $('toggleLineNumbersBtn').classList.toggle('active', state.showLineNumbers);
@@ -1271,6 +1476,11 @@ function renderPureReviewPaper() {
     doc.comments || [],
     state.showResolved,
     state.activeCommentId,
+    {
+      mode: state.commentColorMode,
+      reviewerColors: state.reviewerColors,
+      authorFilter: state.authorFilter,
+    },
   );
   state.anchoredCommentIds = hlRes.anchoredIds;
   state.deletedPinIds = hlRes.deletedPinIds;
@@ -1782,9 +1992,9 @@ function drawMarginConnectors() {
     let color = '#d97706';
     if (cid) {
       const cObj = state.doc.comments?.find((x) => x.id === cid);
-      color = anchorPt.isDeletedPin
-        ? '#be1e2d'
-        : CATEGORY_STROKE_COLORS[safeCategory(cObj?.category || 'revision')];
+      const colorKey = getCommentColorKey(cObj || {});
+      const entry = getPaletteEntry(colorKey);
+      color = isDarkThemeActive() ? entry.strokeDark : entry.stroke;
     } else if (rid) {
       color = card.classList.contains('rev-delete') ? '#be1e2d' : '#2557d6';
     }
@@ -1875,6 +2085,7 @@ function renderReviewSidebar(options?: { force?: boolean }) {
   }
 
   if (!doc || doc.empty) {
+    $('reviewerBar').style.display = 'none';
     listEl.innerHTML = `<div class="empty-cards">${escapeHtml(d.emptyCardsNoDoc)}</div>`;
     return;
   }
@@ -1882,6 +2093,42 @@ function renderReviewSidebar(options?: { force?: boolean }) {
   const syncBtn = $('marginSyncToggleBtn');
   syncBtn.classList.toggle('active', state.marginSync);
   $('marginSyncLabel').textContent = state.marginSync ? d.marginSyncFollow : d.marginSyncList;
+
+  // Render Word-style Per-Reviewer Color & Filter Legend Bar
+  const authorColorMap = getEffectiveAuthorColorMap();
+  const reviewerCounts = new Map<string, number>();
+  for (const c of visibleComments) {
+    const name = normalizeAuthorName(c.author);
+    reviewerCounts.set(name, (reviewerCounts.get(name) || 0) + 1);
+  }
+  if (state.authorFilter && !reviewerCounts.has(state.authorFilter)) {
+    state.authorFilter = null;
+  }
+  const revBar = $('reviewerBar');
+  if (state.commentColorMode === 'author' && reviewerCounts.size > 0 && state.rightTab !== 'revisions') {
+    revBar.style.display = 'flex';
+    revBar.innerHTML = Array.from(reviewerCounts.entries())
+      .map(([name, cnt]) => {
+        const cKey = resolveCommentColorKey({ author: name }, 'author', authorColorMap, state.reviewerColors);
+        const isFiltered = state.authorFilter === name;
+        return `
+          <span class="reviewer-chip ${isFiltered ? 'is-filtered' : ''}">
+            <button type="button" class="reviewer-dot-btn rc-${cKey}" data-pick-author-color="${escapeHtml(name)}" title="${escapeHtml(d.reviewerChipColorTip)}"></button>
+            <button type="button" class="reviewer-chip-name" data-filter-author="${escapeHtml(name)}" title="${escapeHtml(d.reviewerChipFilterTip)}">
+              <span>${escapeHtml(name)}</span>
+              <span class="reviewer-chip-count">${cnt}</span>
+            </button>
+          </span>
+        `;
+      })
+      .join('');
+  } else {
+    revBar.style.display = 'none';
+  }
+
+  const filteredComments = state.authorFilter
+    ? visibleComments.filter((c) => normalizeAuthorName(c.author) === state.authorFilter)
+    : visibleComments;
 
   const entries: Array<{ sortPos: number; group: number; html: string }> = [];
 
@@ -1893,17 +2140,19 @@ function renderReviewSidebar(options?: { force?: boolean }) {
 
   if (state.rightTab === 'all' || state.rightTab === 'comments') {
     const curMd = getEffectiveContent();
-    visibleComments.forEach((c) => {
+    filteredComments.forEach((c) => {
       const safeCat = safeCategory(c.category);
       const cat = getCategoryMeta(safeCat);
+      const authorName = normalizeAuthorName(c.author);
+      const colorKey = resolveCommentColorKey(c, state.commentColorMode, authorColorMap, state.reviewerColors);
+      const authorColorKey = resolveCommentColorKey({ author: authorName }, 'author', authorColorMap, state.reviewerColors);
       const isAct = state.activeCommentId === c.id;
       const isAnchored = state.anchoredCommentIds.has(c.id);
       const isDeletedPin = state.deletedPinIds.has(c.id);
       const checked = state.selectedCommentIds.has(c.id);
       const isEditing = state.editingCommentId === c.id;
       const isReplying = state.replyingCommentId === c.id;
-      const isAiAuthor = /ai|claude|gpt|gemini|codex|antigravity|cursor|assistant/i.test(c.author || '');
-      const initial = (c.author || 'A').trim().slice(0, 1).toUpperCase();
+      const initial = authorName.slice(0, 1).toUpperCase();
       let sortPos = state.commentAnchorOrder.get(c.id);
       if (typeof sortPos !== 'number') {
         const res = resolveCommentAnchorInMarkdown(curMd, c, revisions);
@@ -1954,11 +2203,11 @@ function renderReviewSidebar(options?: { force?: boolean }) {
         sortPos,
         group: 0,
         html: `
-        <div class="review-card cat-${safeCat} ${c.status === 'resolved' ? 'is-resolved' : ''} ${isAct ? 'is-active' : ''}" data-comment-card="${escapeHtml(c.id)}">
+        <div class="review-card cat-${safeCat} rc-${colorKey} ${c.status === 'resolved' ? 'is-resolved' : ''} ${isAct ? 'is-active' : ''}" data-comment-card="${escapeHtml(c.id)}">
           <div class="card-head">
             <input type="checkbox" data-select-comment="${escapeHtml(c.id)}" ${checked ? 'checked' : ''} />
-            <span class="author-avatar ${isAiAuthor ? 'is-ai' : ''}">${escapeHtml(initial)}</span>
-            <span class="card-author">${escapeHtml(c.author)}</span>
+            <button type="button" class="author-avatar author-avatar-btn rc-${authorColorKey}" data-pick-author-color="${escapeHtml(authorName)}" data-stop-card title="${escapeHtml(d.reviewerChipColorTip)}">${escapeHtml(initial)}</button>
+            <span class="card-author">${escapeHtml(authorName)}</span>
             <span class="badge ${cat.badge}"><span class="cat-dot cat-dot-${safeCat}"></span>${escapeHtml(cat.label)}</span>
             ${c.status === 'resolved' ? `<span class="badge green">${escapeHtml(d.badgeResolved)}</span>` : ''}
             ${pinBadgeHtml}
@@ -2088,6 +2337,7 @@ function closePopovers() {
   $('selectionPill').classList.remove('open');
   $('composerPopover').classList.remove('open');
   $('revPopover').classList.remove('open');
+  closeReviewerColorPicker();
 }
 
 function clampPopoverPosition(left: number, top: number, width: number, height: number) {
@@ -2146,9 +2396,26 @@ function openCommentComposer() {
   $('selectionPill').classList.remove('open');
   const pop = $('composerPopover');
   $('composerQuote').textContent = `“${sel.quote.slice(0, 120)}${sel.quote.length > 120 ? '…' : ''}”`;
+  const authInp = $('composerAuthorInput') as HTMLInputElement;
+  authInp.value = getCurrentAuthorName();
+  const knownAuthors = new Set<string>([
+    getCurrentAuthorName(),
+    t().authorSelf,
+    state.resolvedLang === 'zh-CN' ? '导师' : 'Advisor',
+    state.resolvedLang === 'zh-CN' ? '审稿人 1' : 'Reviewer 1',
+    state.resolvedLang === 'zh-CN' ? '审稿人 2' : 'Reviewer 2',
+  ]);
+  for (const c of state.doc?.comments || []) {
+    if (c.author?.trim()) knownAuthors.add(c.author.trim());
+  }
+  $('reviewerAuthorList').innerHTML = Array.from(knownAuthors)
+    .map((a) => `<option value="${escapeHtml(a)}"></option>`)
+    .join('');
+  syncComposerAuthorDot();
+
   const input = $('composerInput') as HTMLTextAreaElement;
   input.value = '';
-  const { x, y } = clampPopoverPosition(sel.rect.left, sel.rect.bottom + 8, 315, 225);
+  const { x, y } = clampPopoverPosition(sel.rect.left, sel.rect.bottom + 8, 320, 265);
   pop.style.left = `${x}px`;
   pop.style.top = `${y}px`;
   pop.classList.add('open');
@@ -2161,6 +2428,12 @@ async function submitNewComment() {
   const input = $('composerInput') as HTMLTextAreaElement;
   const body = input.value.trim();
   if (!doc?.filePath || !sel || !body) return;
+  const authInp = $('composerAuthorInput') as HTMLInputElement;
+  const chosenAuthor = authInp.value.trim() || getCurrentAuthorName();
+  if (chosenAuthor !== state.currentAuthor) {
+    state.currentAuthor = chosenAuthor;
+    scheduleSaveUiPrefs();
+  }
 
   try {
     const res = await callTool<{ comment: ReviewCommentUI; comments: ReviewCommentUI[]; sidecarMtimeMs?: number }>(
@@ -2174,7 +2447,7 @@ async function submitNewComment() {
         lineHint: sel.lineHint,
         body,
         category: state.composerCategory,
-        author: '作者',
+        author: chosenAuthor,
       },
     );
     doc.comments = res.comments;
@@ -2589,6 +2862,13 @@ function wireEvents() {
       closeDropdowns();
     }
     if (
+      !target.closest('#reviewerColorPopover') &&
+      !target.closest('[data-pick-author-color]') &&
+      !target.closest('#composerColorDotBtn')
+    ) {
+      closeReviewerColorPicker();
+    }
+    if (
       !target.closest('#composerPopover') &&
       !target.closest('#selectionPill') &&
       !target.closest('#revPopover') &&
@@ -2637,17 +2917,19 @@ function wireEvents() {
     liveEditor?.insertAcademicSnippet('cite', btn.dataset.insertCite!);
   });
 
-  // Editor Mode switcher
+  // Editor Mode switcher (preserves exact top-visible Markdown source line -> zero jump!)
   document.querySelectorAll<HTMLButtonElement>('[data-editor-mode]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const nextMode = btn.dataset.editorMode as EditorMode;
       if (nextMode === state.editorMode) return;
+      const anchor = captureViewportSourceAnchor();
       if (state.dirty && nextMode === 'review') {
         const ok = await saveContentToDisk({ silent: true });
         if (!ok) return;
       }
       state.editorMode = nextMode;
       renderAll({ preserveSelection: true });
+      restoreViewportSourceAnchor(anchor, state.viewMode);
     });
   });
 
@@ -2668,6 +2950,58 @@ function wireEvents() {
     renderHeaderState();
     scheduleSaveUiPrefs();
   });
+
+  $('commentColorModeBtn').addEventListener('click', () => {
+    state.commentColorMode = state.commentColorMode === 'author' ? 'category' : 'author';
+    if (state.commentColorMode === 'category') state.authorFilter = null;
+    renderHeaderState();
+    syncCenterView({ preserveSelection: true });
+    renderReviewSidebar({ force: true });
+    scheduleSaveUiPrefs();
+  });
+
+  // Reviewer Legend Bar & Per-Reviewer 8-Swatch Color Picker
+  $('reviewerBar').addEventListener('click', (e) => {
+    const target = e.target as HTMLElement;
+    const dotBtn = target.closest<HTMLElement>('[data-pick-author-color]');
+    if (dotBtn) {
+      e.stopPropagation();
+      openReviewerColorPicker(dotBtn.dataset.pickAuthorColor!, dotBtn);
+      return;
+    }
+    const filterBtn = target.closest<HTMLElement>('[data-filter-author]');
+    if (filterBtn) {
+      const name = filterBtn.dataset.filterAuthor!;
+      state.authorFilter = state.authorFilter === name ? null : name;
+      syncCenterView({ preserveSelection: true });
+      renderReviewSidebar({ force: true });
+    }
+  });
+
+  $('reviewerSwatchGrid').addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-pick-swatch]');
+    if (!btn || !state.colorPickerAuthor) return;
+    e.stopPropagation();
+    const author = state.colorPickerAuthor;
+    const colorKey = btn.dataset.pickSwatch as ReviewerColorKey;
+    state.reviewerColors = { ...state.reviewerColors, [author]: colorKey };
+    if (state.commentColorMode !== 'author') {
+      state.commentColorMode = 'author';
+    }
+    closeReviewerColorPicker();
+    syncComposerAuthorDot();
+    renderHeaderState();
+    syncCenterView({ preserveSelection: true });
+    renderReviewSidebar({ force: true });
+    scheduleSaveUiPrefs();
+  });
+
+  $('composerColorDotBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const inp = $('composerAuthorInput') as HTMLInputElement;
+    openReviewerColorPicker(inp.value.trim() || getCurrentAuthorName(), $('composerColorDotBtn'));
+  });
+  $('composerAuthorInput').addEventListener('input', syncComposerAuthorDot);
 
   $('autoSaveToggleBtn').addEventListener('click', () => {
     state.autoSave = !state.autoSave;
@@ -3025,17 +3359,19 @@ function wireEvents() {
     }
   });
 
-  // View Mode Segmented Control
+  // View Mode Segmented Control (preserves exact source line across Markup / Final / Original!)
   document.querySelectorAll<HTMLButtonElement>('[data-view-mode]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const nextView = btn.dataset.viewMode as ViewMode;
       if (nextView === state.viewMode) return;
+      const anchor = captureViewportSourceAnchor();
       if (state.dirty && nextView === 'original') {
         const ok = await saveContentToDisk({ silent: true });
         if (!ok) return;
       }
       state.viewMode = nextView;
       renderAll({ preserveSelection: true });
+      restoreViewportSourceAnchor(anchor, nextView);
     });
   });
 
@@ -3289,6 +3625,13 @@ function wireEvents() {
     const doc = state.doc;
     if (!doc?.filePath) return;
 
+    const pickAvatar = target.closest<HTMLElement>('[data-pick-author-color]');
+    if (pickAvatar) {
+      e.stopPropagation();
+      openReviewerColorPicker(pickAvatar.dataset.pickAuthorColor!, pickAvatar);
+      return;
+    }
+
     if (target.matches('input[data-select-comment]')) {
       e.stopPropagation();
       const cid = target.getAttribute('data-select-comment')!;
@@ -3341,7 +3684,7 @@ function wireEvents() {
           filePath: doc.filePath,
           commentId: cid,
           body,
-          author: '作者',
+          author: getCurrentAuthorName(),
         });
         doc.comments = (doc.comments || []).map((c) => (c.id === cid ? res.comment : c));
         if (res.sidecarMtimeMs) state.lastSidecarMtimeMs = res.sidecarMtimeMs;

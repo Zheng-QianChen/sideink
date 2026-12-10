@@ -33,6 +33,13 @@ import {
   type ReviewCommentUI,
   type TocHeading,
 } from './markdown-renderer.js';
+import {
+  buildAuthorColorMap,
+  normalizeAuthorName,
+  resolveCommentColorKey,
+  type CommentColorMode,
+  type ReviewerColorKey,
+} from './reviewer-colors.js';
 
 export interface LiveTocHeading extends TocHeading {
   pos: number;
@@ -50,6 +57,9 @@ export interface LiveOverlayConfig {
   revisions: RevisionHunk[];
   comments: ReviewCommentUI[];
   showResolved: boolean;
+  commentColorMode: CommentColorMode;
+  reviewerColors: Record<string, string>;
+  authorFilter: string | null;
   activeCommentId: string | null;
   activeRevId: string | null;
   bibliography: Record<string, BibEntryUI>;
@@ -110,6 +120,9 @@ const defaultOverlay: LiveOverlayConfig = {
   revisions: [],
   comments: [],
   showResolved: false,
+  commentColorMode: 'author',
+  reviewerColors: {},
+  authorFilter: null,
   activeCommentId: null,
   activeRevId: null,
   bibliography: {},
@@ -667,7 +680,7 @@ function findCommentRangeInMarkdown(
 class DeletedAnchorPinWidget extends WidgetType {
   constructor(
     readonly commentId: string,
-    readonly category: ReviewCommentUI['category'],
+    readonly colorKey: ReviewerColorKey,
     readonly quote: string,
     readonly isActive: boolean,
   ) {
@@ -676,13 +689,13 @@ class DeletedAnchorPinWidget extends WidgetType {
   eq(other: DeletedAnchorPinWidget): boolean {
     return (
       other.commentId === this.commentId &&
-      other.category === this.category &&
+      other.colorKey === this.colorKey &&
       other.isActive === this.isActive
     );
   }
   toDOM(): HTMLElement {
     const span = document.createElement('span');
-    span.className = `mdr-del-pin mdr-del-pin-${this.category}${this.isActive ? ' is-active' : ''}`;
+    span.className = `mdr-del-pin mdr-del-rc-${this.colorKey}${this.isActive ? ' is-active' : ''}`;
     span.dataset.commentId = this.commentId;
     span.title = `原批注文字已删除：“${(this.quote || '').slice(0, 80)}”`;
     span.innerHTML =
@@ -929,11 +942,20 @@ function buildDecorations(state: EditorState, revisions: RevisionHunk[]): DecoFi
     activeRevisions.find((h) => h.newText && h.newStart <= from && to <= h.newEnd);
 
   // Locate comment anchors (exact + deleted-text tombstone pin recovery!)
-  const resolvedComments: Array<{ comment: ReviewCommentUI; anchor: ResolvedCommentAnchor }> = [];
-  const visibleComments = cfg.comments.filter((c) => cfg.showResolved || c.status === 'open');
+  const authorColorMap = buildAuthorColorMap(
+    cfg.comments.map((c) => c.author),
+    cfg.reviewerColors || {},
+  );
+  const resolvedComments: Array<{ comment: ReviewCommentUI; anchor: ResolvedCommentAnchor; colorKey: ReviewerColorKey }> = [];
+  const visibleComments = cfg.comments.filter(
+    (c) =>
+      (cfg.showResolved || c.status === 'open') &&
+      (!cfg.authorFilter || normalizeAuthorName(c.author) === cfg.authorFilter),
+  );
   for (const c of visibleComments) {
     const anchor = resolveCommentAnchorInMarkdown(fullText, c, revisions);
-    resolvedComments.push({ comment: c, anchor });
+    const colorKey = resolveCommentColorKey(c, cfg.commentColorMode || 'author', authorColorMap, cfg.reviewerColors || {});
+    resolvedComments.push({ comment: c, anchor, colorKey });
     anchorMap.set(c.id, anchor);
   }
 
@@ -1260,7 +1282,7 @@ function buildDecorations(state: EditorState, revisions: RevisionHunk[]): DecoFi
           const insHunk = findInsertedHunkAt(f, t);
           const cHit = resolvedComments.find((rc) => rc.anchor.kind === 'exact' && rc.anchor.from <= f && rc.anchor.to >= t);
           const cCls = cHit
-            ? `mdr-hl mdr-hl-${cHit.comment.category}${cHit.comment.status === 'resolved' ? ' mdr-hl-resolved' : ''}${cfg.activeCommentId === cHit.comment.id ? ' is-active' : ''}`
+            ? `mdr-hl mdr-rc-${cHit.colorKey}${cHit.comment.status === 'resolved' ? ' mdr-hl-resolved' : ''}${cfg.activeCommentId === cHit.comment.id ? ' is-active' : ''}`
             : null;
           addInlineReplace(
             f,
@@ -1439,7 +1461,7 @@ function buildDecorations(state: EditorState, revisions: RevisionHunk[]): DecoFi
   }
 
   // ---- PHASE 3: LIVE Word Comment Highlight + Deleted-Text Tombstone Pin Overlay ----
-  for (const { comment, anchor } of resolvedComments) {
+  for (const { comment, anchor, colorKey } of resolvedComments) {
     const clampedFrom = Math.max(0, Math.min(anchor.from, doc.length));
     const clampedTo = Math.max(clampedFrom, Math.min(anchor.to, doc.length));
     anchoredIds.add(comment.id);
@@ -1451,7 +1473,7 @@ function buildDecorations(state: EditorState, revisions: RevisionHunk[]): DecoFi
           Decoration.widget({
             widget: new DeletedAnchorPinWidget(
               comment.id,
-              comment.category,
+              colorKey,
               comment.quote,
               cfg.activeCommentId === comment.id,
             ),
@@ -1465,7 +1487,7 @@ function buildDecorations(state: EditorState, revisions: RevisionHunk[]): DecoFi
     if (overlapsReplacedBlock(clampedFrom, clampedTo)) continue;
 
     const cls =
-      `mdr-hl mdr-hl-${comment.category}` +
+      `mdr-hl mdr-rc-${colorKey}` +
       (comment.status === 'resolved' ? ' mdr-hl-resolved' : '') +
       (cfg.activeCommentId === comment.id ? ' is-active' : '');
 
@@ -2193,6 +2215,33 @@ export class LivePaperEditor {
   getPosDocTop(pos: number): number {
     const clamped = Math.max(0, Math.min(pos, this.view.state.doc.length));
     return this.view.lineBlockAt(clamped).top;
+  }
+
+  getViewportTopAnchor(scroller: HTMLElement): { line: number; fraction: number } {
+    if (scroller.scrollTop <= 8) return { line: 1, fraction: 0 };
+    const scRect = scroller.getBoundingClientRect();
+    const hostRect = this.view.dom.getBoundingClientRect();
+    const hostTopInScroller = hostRect.top - scRect.top + scroller.scrollTop;
+    const probeY = Math.max(0, scroller.scrollTop - hostTopInScroller + 28);
+    const block = this.view.lineBlockAtHeight(probeY);
+    const lineObj = this.view.state.doc.lineAt(Math.max(0, Math.min(block.from, this.view.state.doc.length)));
+    const fraction = block.height > 0 ? Math.max(0, Math.min(1, (probeY - block.top) / block.height)) : 0;
+    return { line: lineObj.number, fraction };
+  }
+
+  scrollToSourceAnchor(scroller: HTMLElement, line: number, fraction = 0) {
+    if (line <= 1 && fraction <= 0.02) {
+      scroller.scrollTop = 0;
+      return;
+    }
+    const clampedLine = Math.max(1, Math.min(Math.round(line), this.view.state.doc.lines));
+    const pos = this.view.state.doc.line(clampedLine).from;
+    const block = this.view.lineBlockAt(pos);
+    const scRect = scroller.getBoundingClientRect();
+    const hostRect = this.view.dom.getBoundingClientRect();
+    const hostTopInScroller = hostRect.top - scRect.top + scroller.scrollTop;
+    const targetTop = Math.max(0, Math.round(hostTopInScroller + block.top + fraction * block.height - 28));
+    scroller.scrollTop = targetTop;
   }
 
   getPosViewportRect(pos: number): DOMRect | null {
