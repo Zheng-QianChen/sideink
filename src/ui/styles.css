@@ -1133,6 +1133,58 @@ kbd {
 .reviewer-dot-btn.rc-teal    { background: #0891b2; }
 .reviewer-dot-btn.rc-indigo  { background: #4f46e5; }
 
+.ai-opt-pill { display: inline-flex; align-items: center; gap: 5px; }
+.reviewer-dot-inline { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+.reviewer-dot-inline.rc-blue    { background: #2563eb; }
+.reviewer-dot-inline.rc-amber   { background: #d97706; }
+.reviewer-dot-inline.rc-purple  { background: #9333ea; }
+.reviewer-dot-inline.rc-emerald { background: #059669; }
+.reviewer-dot-inline.rc-rose    { background: #e11d48; }
+.reviewer-dot-inline.rc-orange  { background: #ea580c; }
+.reviewer-dot-inline.rc-teal    { background: #0891b2; }
+.reviewer-dot-inline.rc-indigo  { background: #4f46e5; }
+
+.reviewer-chip.is-ai {
+  border-style: dashed;
+}
+.ai-sparkle-ico {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+}
+.ai-role-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4.5px;
+  height: 15px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  background: rgba(8, 145, 178, 0.14);
+  color: #0e7490;
+}
+[data-theme="dark"] .ai-role-badge {
+  background: rgba(34, 211, 238, 0.18);
+  color: #67e8f9;
+}
+.reply-item.is-ai-reply {
+  border-left: 2.5px solid #0891b2;
+  padding-left: 8px;
+  background: rgba(8, 145, 178, 0.05);
+  border-radius: 0 6px 6px 0;
+}
+[data-theme="dark"] .reply-item.is-ai-reply {
+  border-left-color: #22d3ee;
+  background: rgba(34, 211, 238, 0.07);
+}
+.reply-author-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .author-avatar-btn {
   border: none;
   padding: 0;

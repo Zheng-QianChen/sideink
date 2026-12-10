@@ -27,9 +27,13 @@ import {
 } from './live-editor.js';
 import { getDict, resolveUiLanguage, type LangPref, type ResolvedLang } from './i18n.js';
 import {
+  AI_DEFAULT_COLOR,
   REVIEWER_PALETTE,
   buildAuthorColorMap,
+  getCanonicalAiAuthorName,
   getPaletteEntry,
+  isAiReviewerName,
+  isValidReviewerColorKey,
   normalizeAuthorName,
   resolveCommentColorKey,
   type CommentColorMode,
@@ -59,6 +63,8 @@ interface UiPrefsUI {
   commentColorMode?: CommentColorMode;
   reviewerColors?: Record<string, string>;
   currentAuthor?: string;
+  aiAuthorName?: string;
+  aiReviewerColor?: string;
   markupTheme: 'word-red' | 'red-blue';
   uiTheme?: 'auto' | 'light' | 'dark';
   language?: LangPref;
@@ -140,7 +146,7 @@ const isStandaloneBrowserMode = Boolean(bridgeConfig);
 const app = isStandaloneBrowserMode
   ? null
   : new App(
-      { name: 'MarkReview', version: '0.6.3' },
+      { name: 'MarkReview', version: '0.6.4' },
       { availableDisplayModes: ['inline', 'fullscreen'] },
       { autoResize: false },
     );
@@ -166,6 +172,8 @@ const state = {
   commentColorMode: 'author' as CommentColorMode,
   reviewerColors: {} as Record<string, string>,
   currentAuthor: '' as string,
+  aiAuthorName: '' as string,
+  aiReviewerColor: AI_DEFAULT_COLOR as ReviewerColorKey,
   authorFilter: null as string | null,
   colorPickerAuthor: null as string | null,
   cursorLine: 1,
@@ -283,6 +291,7 @@ function applyStaticI18n() {
   setTxt('lineNumbersOptLabel', d.optLineNumbers);
   setTxt('markupOptLabel', d.optMarkupTheme);
   setTxt('commentColorOptLabel', d.optCommentColor);
+  setTxt('aiRoleOptLabel', d.optAiRole);
   setTxt('composerAuthorLabel', d.composerAuthorLabel);
   setTxt('autoSaveOptLabel', d.optAutoSave);
   setTxt('refreshOptLabel', d.optRefresh);
@@ -369,6 +378,8 @@ function scheduleSaveUiPrefs() {
       commentColorMode: state.commentColorMode,
       reviewerColors: state.reviewerColors,
       currentAuthor: state.currentAuthor,
+      aiAuthorName: state.aiAuthorName,
+      aiReviewerColor: state.aiReviewerColor,
       markupTheme: state.markupTheme,
       uiTheme: state.uiTheme,
       language: state.languagePref,
@@ -584,14 +595,24 @@ function getCurrentAuthorName(): string {
   return state.currentAuthor.trim() || t().authorSelf;
 }
 
+function getAiRoleDisplayName(): string {
+  return getCanonicalAiAuthorName(state.aiAuthorName, state.resolvedLang);
+}
+
 function getEffectiveAuthorColorMap(): Map<string, ReviewerColorKey> {
   const authors = (state.doc?.comments || []).map((c) => c.author);
   authors.push(getCurrentAuthorName());
-  return buildAuthorColorMap(authors, state.reviewerColors);
+  return buildAuthorColorMap(authors, state.reviewerColors, state.aiReviewerColor);
 }
 
 function getCommentColorKey(c: { author?: string; category?: string }): ReviewerColorKey {
-  return resolveCommentColorKey(c, state.commentColorMode, getEffectiveAuthorColorMap(), state.reviewerColors);
+  return resolveCommentColorKey(
+    c,
+    state.commentColorMode,
+    getEffectiveAuthorColorMap(),
+    state.reviewerColors,
+    state.aiReviewerColor,
+  );
 }
 
 function isDarkThemeActive(): boolean {
@@ -606,8 +627,15 @@ function syncComposerAuthorDot() {
   const map = buildAuthorColorMap(
     [...(state.doc?.comments || []).map((c) => c.author), name],
     state.reviewerColors,
+    state.aiReviewerColor,
   );
-  const key = resolveCommentColorKey({ author: name, category: state.composerCategory }, 'author', map, state.reviewerColors);
+  const key = resolveCommentColorKey(
+    { author: name, category: state.composerCategory },
+    'author',
+    map,
+    state.reviewerColors,
+    state.aiReviewerColor,
+  );
   dot.className = `reviewer-dot-btn rc-${key}`;
   dot.title = t().reviewerChipColorTip;
 }
@@ -626,8 +654,9 @@ function openReviewerColorPicker(rawAuthor: string, anchorEl: HTMLElement) {
   const map = buildAuthorColorMap(
     [...(state.doc?.comments || []).map((c) => c.author), author],
     state.reviewerColors,
+    state.aiReviewerColor,
   );
-  const currentKey = resolveCommentColorKey({ author }, 'author', map, state.reviewerColors);
+  const currentKey = resolveCommentColorKey({ author }, 'author', map, state.reviewerColors, state.aiReviewerColor);
   const isZh = state.resolvedLang === 'zh-CN';
   const CHECK_SVG =
     '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
@@ -764,6 +793,7 @@ function buildOverlayConfig(): LiveOverlayConfig {
     showResolved: state.showResolved,
     commentColorMode: state.commentColorMode,
     reviewerColors: state.reviewerColors,
+    aiReviewerColor: state.aiReviewerColor,
     authorFilter: state.authorFilter,
     activeCommentId: state.activeCommentId,
     activeRevId: state.activeRevId,
@@ -944,6 +974,12 @@ function applyFullDocumentPayload(payload: DocumentPayload, isFileSwitch: boolea
     }
     if (typeof payload.uiPrefs.currentAuthor === 'string') {
       state.currentAuthor = payload.uiPrefs.currentAuthor;
+    }
+    if (typeof payload.uiPrefs.aiAuthorName === 'string') {
+      state.aiAuthorName = payload.uiPrefs.aiAuthorName;
+    }
+    if (isValidReviewerColorKey(payload.uiPrefs.aiReviewerColor)) {
+      state.aiReviewerColor = payload.uiPrefs.aiReviewerColor;
     }
     state.markupTheme = payload.uiPrefs.markupTheme;
     if (payload.uiPrefs.uiTheme) {
@@ -1163,6 +1199,8 @@ function renderHeaderState() {
     state.uiTheme === 'light' ? d.optUiThemeLight : state.uiTheme === 'dark' ? d.optUiThemeDark : d.optUiThemeAuto;
   $('markupColorTag').textContent = state.markupTheme === 'word-red' ? d.optThemeRed : d.optThemeRedBlue;
   $('commentColorModeTag').textContent = state.commentColorMode === 'author' ? d.optColorByAuthor : d.optColorByCategory;
+  $('aiRoleNameTag').textContent = getAiRoleDisplayName();
+  $('aiRoleColorDot').className = `reviewer-dot-inline rc-${state.aiReviewerColor}`;
   $('fontStateTag').textContent = state.fontSerif ? d.optSerifOn : d.optSerifOff;
   $('lineNumbersTag').textContent = state.showLineNumbers ? d.optOn : d.optOff;
   $('toggleLineNumbersBtn').classList.toggle('active', state.showLineNumbers);
@@ -1479,6 +1517,7 @@ function renderPureReviewPaper() {
     {
       mode: state.commentColorMode,
       reviewerColors: state.reviewerColors,
+      aiReviewerColor: state.aiReviewerColor,
       authorFilter: state.authorFilter,
     },
   );
@@ -2104,18 +2143,28 @@ function renderReviewSidebar(options?: { force?: boolean }) {
   if (state.authorFilter && !reviewerCounts.has(state.authorFilter)) {
     state.authorFilter = null;
   }
+  const ICO_SPARKLE =
+    '<svg class="ai-sparkle-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.1 6.9L21 11l-6.9 2.1L12 20l-2.1-6.9L3 11l6.9-2.1L12 2z"/></svg>';
+
   const revBar = $('reviewerBar');
   if (state.commentColorMode === 'author' && reviewerCounts.size > 0 && state.rightTab !== 'revisions') {
     revBar.style.display = 'flex';
     revBar.innerHTML = Array.from(reviewerCounts.entries())
       .map(([name, cnt]) => {
-        const cKey = resolveCommentColorKey({ author: name }, 'author', authorColorMap, state.reviewerColors);
+        const cKey = resolveCommentColorKey(
+          { author: name },
+          'author',
+          authorColorMap,
+          state.reviewerColors,
+          state.aiReviewerColor,
+        );
         const isFiltered = state.authorFilter === name;
+        const isAi = isAiReviewerName(name);
         return `
-          <span class="reviewer-chip ${isFiltered ? 'is-filtered' : ''}">
+          <span class="reviewer-chip ${isAi ? 'is-ai' : ''} ${isFiltered ? 'is-filtered' : ''}">
             <button type="button" class="reviewer-dot-btn rc-${cKey}" data-pick-author-color="${escapeHtml(name)}" title="${escapeHtml(d.reviewerChipColorTip)}"></button>
             <button type="button" class="reviewer-chip-name" data-filter-author="${escapeHtml(name)}" title="${escapeHtml(d.reviewerChipFilterTip)}">
-              <span>${escapeHtml(name)}</span>
+              ${isAi ? ICO_SPARKLE : ''}<span>${escapeHtml(name)}</span>
               <span class="reviewer-chip-count">${cnt}</span>
             </button>
           </span>
@@ -2144,8 +2193,21 @@ function renderReviewSidebar(options?: { force?: boolean }) {
       const safeCat = safeCategory(c.category);
       const cat = getCategoryMeta(safeCat);
       const authorName = normalizeAuthorName(c.author);
-      const colorKey = resolveCommentColorKey(c, state.commentColorMode, authorColorMap, state.reviewerColors);
-      const authorColorKey = resolveCommentColorKey({ author: authorName }, 'author', authorColorMap, state.reviewerColors);
+      const isAi = isAiReviewerName(authorName);
+      const colorKey = resolveCommentColorKey(
+        c,
+        state.commentColorMode,
+        authorColorMap,
+        state.reviewerColors,
+        state.aiReviewerColor,
+      );
+      const authorColorKey = resolveCommentColorKey(
+        { author: authorName },
+        'author',
+        authorColorMap,
+        state.reviewerColors,
+        state.aiReviewerColor,
+      );
       const isAct = state.activeCommentId === c.id;
       const isAnchored = state.anchoredCommentIds.has(c.id);
       const isDeletedPin = state.deletedPinIds.has(c.id);
@@ -2160,16 +2222,23 @@ function renderReviewSidebar(options?: { force?: boolean }) {
         state.commentAnchorOrder.set(c.id, sortPos);
       }
 
+      const aiEntry = getPaletteEntry(state.aiReviewerColor);
+      const aiStroke = isDarkThemeActive() ? aiEntry.strokeDark : aiEntry.stroke;
       const repliesHtml = c.replies.length
         ? `<div class="card-replies">${c.replies
-            .map(
-              (r) => `
-              <div class="reply-item">
-                <div class="reply-meta"><span>${escapeHtml(r.author)}</span><span class="card-time">${formatTime(r.createdAt)}</span></div>
+            .map((r) => {
+              const rIsAi = isAiReviewerName(r.author);
+              const rStyle = rIsAi ? ` style="border-left-color:${aiStroke};"` : '';
+              return `
+              <div class="reply-item ${rIsAi ? 'is-ai-reply' : ''}"${rStyle}>
+                <div class="reply-meta">
+                  <span class="reply-author-wrap">${rIsAi ? `<span style="color:${aiStroke};display:inline-flex;">${ICO_SPARKLE}</span>` : ''}<span>${escapeHtml(r.author)}</span>${rIsAi ? `<span class="ai-role-badge" style="color:${aiStroke};background:${aiStroke}22;">AI</span>` : ''}</span>
+                  <span class="card-time">${formatTime(r.createdAt)}</span>
+                </div>
                 <div>${escapeHtml(r.body)}</div>
               </div>
-            `,
-            )
+            `;
+            })
             .join('')}</div>`
         : '';
 
@@ -2203,11 +2272,12 @@ function renderReviewSidebar(options?: { force?: boolean }) {
         sortPos,
         group: 0,
         html: `
-        <div class="review-card cat-${safeCat} rc-${colorKey} ${c.status === 'resolved' ? 'is-resolved' : ''} ${isAct ? 'is-active' : ''}" data-comment-card="${escapeHtml(c.id)}">
+        <div class="review-card cat-${safeCat} rc-${colorKey} ${isAi ? 'is-ai-card' : ''} ${c.status === 'resolved' ? 'is-resolved' : ''} ${isAct ? 'is-active' : ''}" data-comment-card="${escapeHtml(c.id)}">
           <div class="card-head">
             <input type="checkbox" data-select-comment="${escapeHtml(c.id)}" ${checked ? 'checked' : ''} />
-            <button type="button" class="author-avatar author-avatar-btn rc-${authorColorKey}" data-pick-author-color="${escapeHtml(authorName)}" data-stop-card title="${escapeHtml(d.reviewerChipColorTip)}">${escapeHtml(initial)}</button>
+            <button type="button" class="author-avatar author-avatar-btn ${isAi ? 'is-ai' : ''} rc-${authorColorKey}" data-pick-author-color="${escapeHtml(authorName)}" data-stop-card title="${escapeHtml(d.reviewerChipColorTip)}">${isAi ? ICO_SPARKLE : escapeHtml(initial)}</button>
             <span class="card-author">${escapeHtml(authorName)}</span>
+            ${isAi ? `<span class="ai-role-badge" style="color:${aiStroke};background:${aiStroke}22;">AI</span>` : ''}
             <span class="badge ${cat.badge}"><span class="cat-dot cat-dot-${safeCat}"></span>${escapeHtml(cat.label)}</span>
             ${c.status === 'resolved' ? `<span class="badge green">${escapeHtml(d.badgeResolved)}</span>` : ''}
             ${pinBadgeHtml}
@@ -2517,7 +2587,7 @@ function buildAiFeedbackPrompt(): { text: string; count: number } | null {
       'Guidelines:',
       '1. Keep the source `.md` file 100% clean — do NOT inject raw comment markers into the Markdown.',
       '2. Edit the `.md` file directly while preserving my locked Track Changes baseline so I can review and Accept/Reject each hunk in MarkReview.',
-      '3. Call `reply_review_comment` for each addressed comment explaining your edit briefly (MarkReview auto-syncs changes).',
+      '3. Call `reply_review_comment` for each addressed comment explaining your edit briefly, or `add_review_comment` to leave your own AI Reviewer margin comments (MarkReview auto-syncs changes).',
       '',
       'Review Comments:',
     ];
@@ -2539,7 +2609,7 @@ function buildAiFeedbackPrompt(): { text: string; count: number } | null {
     '修改要求：',
     '1. 保持原 `.md` 文件干净，不要在正文里写入批注语法；',
     '2. 直接修改原 `.md` 文件并保留我已锁定的 Track Changes 基线（以便我在 MarkReview 审阅器里逐条查看修订并接受/拒绝）；',
-    '3. 修改后调用 `reply_review_comment` 简要回复对应批注说明改动要点（审阅界面会自动同步更新）。',
+    '3. 修改后调用 `reply_review_comment` 简要回复对应批注说明改动要点；如需主动补充审稿意见，可调用 `add_review_comment` 以专属「AI 审稿人」角色添加页边批注（审阅界面会自动同步更新）。',
     '',
     '批注清单：',
   ];
@@ -2864,7 +2934,8 @@ function wireEvents() {
     if (
       !target.closest('#reviewerColorPopover') &&
       !target.closest('[data-pick-author-color]') &&
-      !target.closest('#composerColorDotBtn')
+      !target.closest('#composerColorDotBtn') &&
+      !target.closest('#aiRoleColorBtn')
     ) {
       closeReviewerColorPicker();
     }
@@ -2960,6 +3031,13 @@ function wireEvents() {
     scheduleSaveUiPrefs();
   });
 
+  $('aiRoleColorBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const anchor = $('moreMenuBtn');
+    closeDropdowns();
+    openReviewerColorPicker(getAiRoleDisplayName(), anchor);
+  });
+
   // Reviewer Legend Bar & Per-Reviewer 8-Swatch Color Picker
   $('reviewerBar').addEventListener('click', (e) => {
     const target = e.target as HTMLElement;
@@ -2984,7 +3062,17 @@ function wireEvents() {
     e.stopPropagation();
     const author = state.colorPickerAuthor;
     const colorKey = btn.dataset.pickSwatch as ReviewerColorKey;
-    state.reviewerColors = { ...state.reviewerColors, [author]: colorKey };
+    if (isAiReviewerName(author)) {
+      state.aiReviewerColor = colorKey;
+      // Keep all AI role variants unified under the chosen exclusive AI color
+      const cleaned = { ...state.reviewerColors };
+      for (const k of Object.keys(cleaned)) {
+        if (isAiReviewerName(k)) delete cleaned[k];
+      }
+      state.reviewerColors = cleaned;
+    } else {
+      state.reviewerColors = { ...state.reviewerColors, [author]: colorKey };
+    }
     if (state.commentColorMode !== 'author') {
       state.commentColorMode = 'author';
     }

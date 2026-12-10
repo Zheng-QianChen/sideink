@@ -43,13 +43,13 @@ Most Markdown review MCP tools only provide a read-only preview for `PLAN.md`. *
 | 100% offline, zero CDN, zero runtime npm deps | ✅ | ✅ | Varies | ❌ |
 
 - **Obsidian / Typora-Style Single-Pane Live Preview** — CodeMirror 6 live rendering with offline **KaTeX** math (`$...$`, `$$...$$`, `\begin{align}`), horizontally scrollable academic three-line tables, Pandoc/BibTeX `[@key]` citations, footnotes, high-DPI local figures (up to 10 MiB, supporting Markdown, Obsidian `![[img]]`, and `<img>`), YAML frontmatter card, **Editorial Margin Line Numbers** (`Alt+L`, exact Markdown source line numbers across Live, Read, and Source modes), **Outline TOC** (`Ctrl+Shift+O`, with scroll-spy, section filter, and comment/change dots), **Find & Replace** (`Ctrl+F` / `Ctrl+H`, Case/Word/Regex + undoable Track Changes), and proportional **Word-style page zoom (`60%–200%`)**.
-- **Word-Style Paragraph-Aligned Comments, Per-Reviewer Colors & Tombstone Pins** — Margin comments align right beside their paragraphs with **live dashed SVG connector lines** (toggleable between `Follow` and compact `List` modes). Like Microsoft Word, **each reviewer automatically gets a distinct color** with a 1-click 8-color swatch picker, reviewer filter chips, and an identity switcher in the comment composer. Even when commented text is completely deleted, 4-tier prefix/suffix anchor recovery keeps an inline tombstone pin right at the original spot with its connector line intact. All comments and baselines live cleanly in `<paper-dir>/.md-review/<file>.review.json`.
+- **Word-Style Paragraph-Aligned Comments, Dedicated AI Reviewer Role & Tombstone Pins** — Margin comments align right beside their paragraphs with **live dashed SVG connector lines** (toggleable between `Follow` and compact `List` modes). Like Microsoft Word, **each human reviewer gets a distinct color** with a 1-click 8-color swatch picker and filter chips, while **AI has its own dedicated Reviewer role** (`AI Reviewer` / `AI 审稿人`) with a reserved signature color, sparkle (`✦`) avatar/badge, and direct `add_review_comment` MCP tool for AI co-reviewing. Even when commented text is completely deleted, 4-tier prefix/suffix anchor recovery keeps an inline tombstone pin right at the original spot with its connector line intact. All comments and baselines live cleanly in `<paper-dir>/.md-review/<file>.review.json`.
 - **Annotated Academic Export (`.docx` & `.tex`)**:
   - **Microsoft Word (`.docx`)**: Genuine native Word review comments (`word/comments.xml`), **optional genuine native Word Track Changes (`<w:ins>` / `<w:del>` OOXML)**, three-line tables, figures, and auto-generated BibTeX References.
   - **LaTeX (`.tex`)**: Auto-detects CJK (`ctexart`) vs English (`article`), `booktabs` tables, and **inline anchored review annotations** right beside matching paragraphs (either zero-package `% [MD-REVIEW]` comments or visible PDF `\todo[inline]{...}` boxes) plus optional Track Changes.
 - **Dual-Transport Multi-Host Architecture**:
   - **MCP Apps hosts** (**Antigravity, Cursor, ZCode, DSH + `dsh-mcp-apps`**): Renders natively inside the host UI pane/inline frame with fullscreen toggle.
-  - **CLI / Non-UI hosts** (**Codex, bare DSH**): Automatically detects lack of `io.modelcontextprotocol/ui`, hides all 17 internal UI RPCs (exposing only 6 clean model tools — zero context pollution!), and opens a token-authenticated `127.0.0.1` local browser reviewer with SSE tab reuse and one-click **Copy Notes**.
+  - **CLI / Non-UI hosts** (**Codex, bare DSH**): Automatically detects lack of `io.modelcontextprotocol/ui`, hides all 17 internal UI RPCs (exposing only 7 clean model tools — zero context pollution!), and opens a token-authenticated `127.0.0.1` local browser reviewer with SSE tab reuse and one-click **Copy Notes**.
 - **Bilingual UI (`English` / `中文`), Light/Dark/Auto Appearance & First-Run AI Onboarding** — Adapts to system locale and host theme (with 1-click toggles), and prompts your AI agent once on first launch to configure language, markup colors, export defaults, and check `python-docx`.
 - **100% Offline & Secure** — Strict zero-network CSP (`connectDomains: []`, `resourceDomains: []`), UNC/SMB blocking, and `realpath` workspace containment.
 
@@ -115,15 +115,16 @@ npx -y markreview --serve ./paper.md
 
 ---
 
-## MCP Tools Exposed to AI Agents (6 Clean Tools)
+## MCP Tools Exposed to AI Agents (7 Clean Tools)
 
 | Tool | Purpose |
 |---|---|
 | `open_md_review` | Open/refresh a `.md` paper in the embedded MCP App pane or local browser reviewer |
-| `configure_md_review` | Read/save user preferences (language, theme, colors, export defaults, AI resolve habit) & check `python-docx` |
+| `configure_md_review` | Read/save user preferences (language, theme, reviewer & AI role colors, export defaults, AI resolve habit) & check `python-docx` |
 | `get_review_comments` | Read sidecar comments & pending Track Changes summary without touching the `.md` file |
 | `save_review_baseline` | Snapshot current `.md` as Track Changes baseline before AI revisions |
-| `reply_review_comment` | Reply to a review comment thread (and optionally mark it resolved) |
+| `add_review_comment` | Add an anchored margin comment under the dedicated **AI Reviewer** role (auto-detects context & line) |
+| `reply_review_comment` | Reply to a review comment thread under the dedicated **AI Reviewer** role (and optionally mark it resolved) |
 | `export_reviewed_paper` | Export `.docx` (native Word comments & optional Track Changes) or `.tex` (inline `%` / `\todo` notes & optional Track Changes) |
 
 ---

@@ -441,6 +441,8 @@ const uiHandlers: Record<string, UiHandlerFn> = {
         ? { reviewerColors: args.reviewerColors as Record<string, string> }
         : {}),
       ...(typeof args.currentAuthor === 'string' ? { currentAuthor: args.currentAuthor } : {}),
+      ...(typeof args.aiAuthorName === 'string' ? { aiAuthorName: args.aiAuthorName } : {}),
+      ...(typeof args.aiReviewerColor === 'string' ? { aiReviewerColor: args.aiReviewerColor } : {}),
       ...(args.markupTheme === 'word-red' || args.markupTheme === 'red-blue' ? { markupTheme: args.markupTheme } : {}),
       ...(args.uiTheme === 'auto' || args.uiTheme === 'light' || args.uiTheme === 'dark' ? { uiTheme: args.uiTheme } : {}),
       ...(args.language === 'auto' || args.language === 'zh-CN' || args.language === 'en' ? { language: args.language } : {}),
@@ -525,7 +527,7 @@ process.on('SIGTERM', () => {
 
 const server = new McpServer({
   name: 'markreview',
-  version: '0.6.3',
+  version: '0.6.4',
 });
 
 async function buildFirstRunOnboardingHint(): Promise<{
@@ -803,6 +805,143 @@ server.registerTool(
   },
 );
 
+function resolveDefaultAiAuthor(): string {
+  const prefs = readGlobalState().uiPrefs;
+  if (prefs.aiAuthorName && prefs.aiAuthorName.trim()) {
+    return prefs.aiAuthorName.trim();
+  }
+  return prefs.language === 'en' ? 'AI Reviewer' : 'AI 审稿人';
+}
+
+function locateQuoteContextInMarkdown(
+  content: string,
+  quote: string,
+  lineHint?: number,
+): { prefix: string; suffix: string; headingContext: string; lineHint: number } {
+  const q = quote.trim();
+  let matchIdx = -1;
+  let matchLen = q.length;
+
+  if (q) {
+    const hits: number[] = [];
+    let from = 0;
+    while (from < content.length) {
+      const idx = content.indexOf(q, from);
+      if (idx === -1) break;
+      hits.push(idx);
+      from = idx + 1;
+    }
+    if (hits.length === 1) {
+      matchIdx = hits[0];
+    } else if (hits.length > 1) {
+      if (lineHint && lineHint > 0) {
+        let best = hits[0];
+        let bestDist = Infinity;
+        for (const h of hits) {
+          const ln = content.slice(0, h).split('\n').length;
+          const dist = Math.abs(ln - lineHint);
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = h;
+          }
+        }
+        matchIdx = best;
+      } else {
+        matchIdx = hits[0];
+      }
+    }
+  }
+
+  if (matchIdx === -1) {
+    return {
+      prefix: '',
+      suffix: '',
+      headingContext: '',
+      lineHint: lineHint && lineHint > 0 ? lineHint : 1,
+    };
+  }
+
+  const prefix = content.slice(Math.max(0, matchIdx - 36), matchIdx);
+  const suffix = content.slice(matchIdx + matchLen, Math.min(content.length, matchIdx + matchLen + 36));
+  const beforeLines = content.slice(0, matchIdx).split('\n');
+  const computedLine = beforeLines.length;
+  let headingContext = '';
+  for (let i = beforeLines.length - 1; i >= 0; i--) {
+    const hm = beforeLines[i].match(/^\s{0,3}#{1,6}\s+(.+?)\s*#*$/);
+    if (hm) {
+      headingContext = hm[1].replace(/[*_`]/g, '').trim();
+      break;
+    }
+  }
+  return { prefix, suffix, headingContext, lineHint: computedLine };
+}
+
+server.registerTool(
+  'add_review_comment',
+  {
+    title: 'Add AI Review Comment',
+    description:
+      'Add a clean sidecar review comment anchored to a quote in the Markdown file under the dedicated AI Reviewer role (without modifying the source .md file). Automatically computes prefix/suffix/heading/line context from the quote.',
+    inputSchema: {
+      filePath: z.string().describe('Absolute path to the Markdown file'),
+      quote: z.string().describe('Exact text excerpt in the Markdown file to anchor this comment on'),
+      body: z.string().describe('Review comment text explaining the issue, suggestion, or praise'),
+      category: z
+        .enum(['revision', 'question', 'citation', 'polish', 'praise'])
+        .optional()
+        .describe('Comment category (default: revision)'),
+      author: z
+        .string()
+        .optional()
+        .describe('Reviewer name (defaults to the dedicated AI reviewer role, e.g. "AI 审稿人" / "AI Reviewer")'),
+      prefix: z.string().optional().describe('Optional preceding text context (auto-detected if omitted)'),
+      suffix: z.string().optional().describe('Optional following text context (auto-detected if omitted)'),
+      headingContext: z.string().optional().describe('Optional section heading (auto-detected if omitted)'),
+      lineHint: z.number().optional().describe('Optional 1-based line hint to disambiguate repeated quotes'),
+    },
+  },
+  async ({ filePath, quote, body, category = 'revision', author, prefix, suffix, headingContext, lineHint }) => {
+    const { absPath, content } = readMarkdownFile(filePath);
+    const sidecar = loadOrInitSidecar(absPath, content);
+    const autoCtx = locateQuoteContextInMarkdown(content, quote, lineHint);
+    const resolvedAuthor = (author || '').trim() || resolveDefaultAiAuthor();
+    const now = new Date().toISOString();
+    const comment = {
+      id: makeId('cmt'),
+      quote: quote.trim(),
+      prefix: typeof prefix === 'string' && prefix ? prefix : autoCtx.prefix,
+      suffix: typeof suffix === 'string' && suffix ? suffix : autoCtx.suffix,
+      headingContext: typeof headingContext === 'string' && headingContext ? headingContext : autoCtx.headingContext,
+      lineHint: typeof lineHint === 'number' && lineHint > 0 ? lineHint : autoCtx.lineHint,
+      body: body.trim(),
+      author: resolvedAuthor,
+      category: sanitizeCategory(category),
+      status: 'open' as const,
+      createdAt: now,
+      updatedAt: now,
+      replies: [],
+    };
+    sidecar.comments.push(comment);
+    saveSidecar(absPath, sidecar);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Added review comment [${comment.id}] as "${resolvedAuthor}" at ${comment.headingContext || 'body'} (line ${comment.lineHint}).`,
+        },
+      ],
+      structuredContent: {
+        filePath: absPath,
+        commentId: comment.id,
+        author: resolvedAuthor,
+        lineHint: comment.lineHint,
+        headingContext: comment.headingContext,
+        totalCommentsCount: sidecar.comments.length,
+      },
+    };
+  },
+);
+
 server.registerTool(
   'reply_review_comment',
   {
@@ -813,11 +952,14 @@ server.registerTool(
       filePath: z.string().describe('Absolute path to the Markdown file'),
       commentId: z.string().describe('ID of the comment to reply to'),
       body: z.string().describe('Reply text explaining the revision or answering the question'),
-      author: z.string().optional().describe('Author name (default: AI)'),
+      author: z
+        .string()
+        .optional()
+        .describe('Author name (defaults to the dedicated AI reviewer role, e.g. "AI 审稿人" / "AI Reviewer")'),
       resolve: z.boolean().optional().describe('Whether to mark the comment resolved (default: false)'),
     },
   },
-  async ({ filePath, commentId, body, author = 'AI', resolve = false }) => {
+  async ({ filePath, commentId, body, author, resolve = false }) => {
     const { absPath, content } = readMarkdownFile(filePath);
     const sidecar = loadOrInitSidecar(absPath, content);
     const target = sidecar.comments.find((c) => c.id === commentId);
@@ -827,8 +969,9 @@ server.registerTool(
         content: [{ type: 'text', text: `Comment ID not found: ${commentId}` }],
       };
     }
+    const resolvedAuthor = (author || '').trim() || resolveDefaultAiAuthor();
     const now = new Date().toISOString();
-    target.replies.push({ id: makeId('rep'), author, body: body.trim(), createdAt: now });
+    target.replies.push({ id: makeId('rep'), author: resolvedAuthor, body: body.trim(), createdAt: now });
     if (resolve) target.status = 'resolved';
     target.updatedAt = now;
     saveSidecar(absPath, sidecar);
@@ -836,7 +979,7 @@ server.registerTool(
       content: [
         {
           type: 'text',
-          text: `Replied to comment ${commentId}${resolve ? ' and marked resolved' : ''}.`,
+          text: `Replied to comment ${commentId} as "${resolvedAuthor}"${resolve ? ' and marked resolved' : ''}.`,
         },
       ],
     };
@@ -857,7 +1000,12 @@ server.registerTool(
       showLineNumbers: z.boolean().optional().describe('Show subtle line numbers in the left paper margin'),
       commentColorMode: z.enum(['author', 'category']).optional().describe('Color comments by reviewer (Word-style) or by category'),
       reviewerColors: z.record(z.string(), z.string()).optional().describe('Custom color key per reviewer name'),
-      currentAuthor: z.string().optional().describe('Default reviewer name for new comments and replies'),
+      currentAuthor: z.string().optional().describe('Default reviewer name for human comments and replies'),
+      aiAuthorName: z.string().optional().describe('Dedicated AI reviewer display name (default: "AI 审稿人" / "AI Reviewer")'),
+      aiReviewerColor: z
+        .enum(['blue', 'amber', 'purple', 'emerald', 'rose', 'orange', 'teal', 'indigo'])
+        .optional()
+        .describe('Dedicated signature color for the AI reviewer role (default: teal)'),
       zoomPercent: z.number().min(60).max(200).optional().describe('Default page zoom (60-200)'),
       workflowFocus: z.enum(['academic', 'specs', 'general']).optional().describe('Primary writing workflow'),
       defaultExportComments: z.boolean().optional().describe('Include comments by default on export'),
@@ -879,6 +1027,8 @@ server.registerTool(
         ...(args.commentColorMode !== undefined ? { commentColorMode: args.commentColorMode } : {}),
         ...(args.reviewerColors !== undefined ? { reviewerColors: args.reviewerColors } : {}),
         ...(args.currentAuthor !== undefined ? { currentAuthor: args.currentAuthor } : {}),
+        ...(args.aiAuthorName !== undefined ? { aiAuthorName: args.aiAuthorName } : {}),
+        ...(args.aiReviewerColor !== undefined ? { aiReviewerColor: args.aiReviewerColor } : {}),
         ...(args.zoomPercent !== undefined ? { zoomPercent: args.zoomPercent } : {}),
         ...(args.workflowFocus !== undefined ? { workflowFocus: args.workflowFocus } : {}),
         ...(args.defaultExportComments !== undefined ? { defaultExportComments: args.defaultExportComments } : {}),
@@ -1089,6 +1239,8 @@ registerInternalUiTool('review_save_prefs', 'Save UI Preferences', 'App-only: pe
   commentColorMode: z.enum(['author', 'category']).optional(),
   reviewerColors: z.record(z.string(), z.string()).optional(),
   currentAuthor: z.string().optional(),
+  aiAuthorName: z.string().optional(),
+  aiReviewerColor: z.enum(['blue', 'amber', 'purple', 'emerald', 'rose', 'orange', 'teal', 'indigo']).optional(),
   markupTheme: z.enum(['word-red', 'red-blue']).optional(),
   uiTheme: z.enum(['auto', 'light', 'dark']).optional(),
   language: z.enum(['auto', 'zh-CN', 'en']).optional(),

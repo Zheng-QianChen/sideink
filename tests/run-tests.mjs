@@ -297,7 +297,8 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
 
       const toolsResp = await s.rpc('tools/list', {});
       const names = toolsResp.result.tools.map((t) => t.name);
-      assert.equal(names.length, 6, `Non-UI host must expose only 6 model tools; got ${names.length}: ${names.join(', ')}`);
+      assert.equal(names.length, 7, `Non-UI host must expose only 7 model tools; got ${names.length}: ${names.join(', ')}`);
+      assert.ok(names.includes('add_review_comment'), 'Expected add_review_comment model tool');
 
       // First open_md_review MUST trigger First-Run Onboarding!
       const open1 = await s.rpc('tools/call', {
@@ -323,6 +324,20 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
       });
       assert.equal(cfgResp.result.structuredContent.onboarding.completed, true);
       assert.equal(cfgResp.result.structuredContent.uiPrefs.language, 'en');
+
+      // Test dedicated AI Reviewer role via add_review_comment (auto-context + default AI Reviewer author!)
+      const addAiResp = await s.rpc('tools/call', {
+        name: 'add_review_comment',
+        arguments: {
+          filePath: mdPath,
+          quote: 'linear scaling',
+          body: 'Consider adding strong-scaling efficiency numbers alongside weak scaling.',
+          category: 'question',
+        },
+      });
+      assert.ok(!addAiResp.result.isError, addAiResp.result.content[0].text);
+      assert.equal(addAiResp.result.structuredContent.author, 'AI Reviewer');
+      assert.ok(addAiResp.result.structuredContent.lineHint >= 1);
 
       // Second open_md_review MUST NOT trigger onboarding again!
       const open2 = await s.rpc('tools/call', {
@@ -388,13 +403,13 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
         console.log('[SKIP] 3a-docx. python-docx not installed in this environment');
       }
 
-      console.log('[PASS] 3a. Codex/DSH mode (6-tool gating, first-run onboarding, loopback security)');
+      console.log('[PASS] 3a. Codex/DSH mode (7-tool gating, AI Reviewer role, first-run onboarding, loopback security)');
     } finally {
       s.child.kill();
     }
   }
 
-  // 3b. MCP Apps host mode (Antigravity / Cursor / ZCode -> 23 tools enabled)
+  // 3b. MCP Apps host mode (Antigravity / Cursor / ZCode -> 24 tools enabled)
   {
     const s = spawnMcp([]);
     try {
@@ -410,8 +425,8 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
       s.notify('notifications/initialized', {});
       await new Promise((r) => setTimeout(r, 120));
       const toolsResp = await s.rpc('tools/list', {});
-      assert.equal(toolsResp.result.tools.length, 23, `MCP Apps host expected 23 tools, got ${toolsResp.result.tools.length}`);
-      console.log('[PASS] 3b. Antigravity/Cursor/ZCode MCP Apps mode (23 tools enabled)');
+      assert.equal(toolsResp.result.tools.length, 24, `MCP Apps host expected 24 tools, got ${toolsResp.result.tools.length}`);
+      console.log('[PASS] 3b. Antigravity/Cursor/ZCode MCP Apps mode (24 tools enabled)');
     } finally {
       s.child.kill();
     }

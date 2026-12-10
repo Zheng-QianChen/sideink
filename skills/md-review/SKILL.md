@@ -27,7 +27,8 @@ Once the user replies (or asks to keep defaults), immediately call **`configure_
 - `configure_md_review(...)` — Reads/persists user preferences (language, appearance theme, markup colors, font, zoom, export annotation defaults, AI resolve habit), checks `python-docx` availability, and completes first-run onboarding.
 - `get_review_comments(filePath, status?, limit?)` — Reads sidecar review comments (`open`, `resolved`, or `all`) plus current Track Changes summary without modifying the source `.md` file.
 - `save_review_baseline(filePath, label?)` — Snapshots the current `.md` file as the **Track Changes baseline** BEFORE revising so deletions and insertions render cleanly for per-hunk Accept/Reject.
-- `reply_review_comment(filePath, commentId, body, author?, resolve?)` — Adds an AI reply to a comment thread in the sidecar file (optionally marking it resolved).
+- `add_review_comment(filePath, quote, body, category?, author?, ...)` — Adds a clean sidecar review comment anchored to `quote` under the dedicated **AI Reviewer** role (`AI 审稿人` / `AI Reviewer`, with its own reserved color & sparkle badge). Automatically detects `prefix`, `suffix`, `headingContext`, and `lineHint` from the `.md` file.
+- `reply_review_comment(filePath, commentId, body, author?, resolve?)` — Adds a reply under the dedicated **AI Reviewer** role to an existing comment thread in the sidecar file (optionally marking it resolved).
 - `export_reviewed_paper(filePath, format, outputPath?, includeComments?, includeResolved?, includeTrackChanges?, latexCommentStyle?, workspaceRoot?)` — Exports the paper to Microsoft Word (`.docx` with native Word comments + optional native Word Track Changes `<w:ins>`/`<w:del>` + BibTeX References) or LaTeX (`.tex` with inline anchored `% [MD-REVIEW]` / `\todo{}` comments + optional Track Changes).
 
 ## Standard Revision Loop (ALWAYS Follow!)
@@ -39,7 +40,7 @@ When the user asks you to revise a paper based on comments in MarkReview (whethe
    - If `pendingChangesCount == 0`, call `save_review_baseline(filePath, "Before AI revision")` BEFORE editing so your changes appear as Track Changes.
    - If `pendingChangesCount > 0`, do **NOT** overwrite the baseline (otherwise earlier unreviewed Track Changes would be hidden!).
 3. **Edit the `.md` file directly** using your host's native file-editing tool. Keep the `.md` file 100% clean — NEVER inject raw comment syntax into the paper prose.
-4. **Reply to each addressed comment** via `reply_review_comment` explaining briefly what you changed. Follow the user's saved `aiResolveAfterEdit` preference (default `resolve: false` so the user verifies first).
+4. **Reply or annotate under the dedicated AI Reviewer role** — Call `reply_review_comment` for each addressed human comment explaining briefly what you changed (following `aiResolveAfterEdit`, default `resolve: false`). When asked to peer-review or critique a paper, call `add_review_comment(filePath, quote, body, category)` so your comments appear with the dedicated **AI Reviewer** sparkle badge and signature color without touching the `.md` file.
 5. **Sync the reviewer UI** — MarkReview automatically polls disk/sidecar changes every few seconds and syncs silently while preserving scroll position. Only call `open_md_review(filePath)` again if the user explicitly asked to open/reopen the reviewer.
 
 ## Sidecar Storage Convention

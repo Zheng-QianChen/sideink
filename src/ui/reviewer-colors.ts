@@ -39,6 +39,22 @@ export const CATEGORY_TO_COLOR_KEY: Record<string, ReviewerColorKey> = {
   praise: 'emerald',
 };
 
+export const AI_DEFAULT_COLOR: ReviewerColorKey = 'teal';
+
+const AI_AUTHOR_RE =
+  /^(?:ai(?:\b|[\s_-]*(?:审稿|助手|评论|编辑|评审|reviewer|assistant|agent|editor))|claude\b|gpt\b|gemini\b|codex\b|cursor\b|antigravity\b|deepseek\b|copilot\b|assistant\b)/i;
+
+export function isAiReviewerName(author: string | undefined | null): boolean {
+  const s = (author || '').trim();
+  return Boolean(s && AI_AUTHOR_RE.test(s));
+}
+
+export function getCanonicalAiAuthorName(customName: string | undefined | null, lang: 'zh-CN' | 'en'): string {
+  const s = (customName || '').trim();
+  if (s) return s;
+  return lang === 'en' ? 'AI Reviewer' : 'AI 审稿人';
+}
+
 export function isValidReviewerColorKey(v: unknown): v is ReviewerColorKey {
   return typeof v === 'string' && VALID_COLOR_KEYS.has(v);
 }
@@ -64,13 +80,14 @@ function stableHash(str: string): number {
 /**
  * Resolve every reviewer's color deterministically:
  * 1. Explicit user override in `customColors` always wins.
- * 2. Otherwise, distinct reviewers in the document are assigned unused colors from
- *    REVIEWER_PALETTE in order (starting with blue -> purple -> emerald -> amber -> rose -> ...),
- *    guaranteeing up to 8 reviewers in the same document always get distinct colors!
+ * 2. AI reviewers use the dedicated `aiColor` (default: 'teal', reserved exclusively for AI by default).
+ * 3. Human reviewers get stable index-pinned colors from HUMAN_AUTO_ORDER so changing one reviewer's color
+ *    never shifts other reviewers and never collides with AI's signature color!
  */
 export function buildAuthorColorMap(
   authors: string[],
   customColors: Record<string, string>,
+  aiColor: ReviewerColorKey = AI_DEFAULT_COLOR,
 ): Map<string, ReviewerColorKey> {
   const result = new Map<string, ReviewerColorKey>();
   const used = new Set<ReviewerColorKey>();
@@ -85,33 +102,44 @@ export function buildAuthorColorMap(
     }
   }
 
-  // Pass 1: apply explicit custom colors
+  // Pass 1: apply explicit custom colors & reserve dedicated AI role color
   for (const name of uniqueAuthors) {
     const custom = customColors[name];
     if (isValidReviewerColorKey(custom)) {
       result.set(name, custom);
       used.add(custom);
+    } else if (isAiReviewerName(name)) {
+      result.set(name, aiColor);
+      used.add(aiColor);
     }
   }
 
-  // Pass 2: assign stable index-pinned default colors so changing one reviewer's color never shifts others!
-  const autoOrder: ReviewerColorKey[] = ['amber', 'purple', 'blue', 'emerald', 'rose', 'teal', 'orange', 'indigo'];
-  uniqueAuthors.forEach((name, idx) => {
-    if (result.has(name)) return;
-    const preferred = autoOrder[idx % autoOrder.length];
+  // Reserve aiColor from human auto-assignment so AI always stands out from human reviewers
+  used.add(aiColor);
+
+  // Pass 2: assign stable index-pinned default colors for human reviewers
+  const humanAutoOrder: ReviewerColorKey[] = ['amber', 'purple', 'blue', 'emerald', 'rose', 'orange', 'indigo', 'teal'];
+  let humanIdx = 0;
+  for (const name of uniqueAuthors) {
+    if (result.has(name)) {
+      if (!isAiReviewerName(name)) humanIdx++;
+      continue;
+    }
+    const preferred = humanAutoOrder[humanIdx % humanAutoOrder.length];
+    humanIdx++;
     if (!used.has(preferred)) {
       result.set(name, preferred);
       used.add(preferred);
-      return;
+      continue;
     }
-    const free = autoOrder.find((k) => !used.has(k));
+    const free = humanAutoOrder.find((k) => !used.has(k));
     if (free) {
       result.set(name, free);
       used.add(free);
     } else {
-      result.set(name, autoOrder[stableHash(name) % autoOrder.length]);
+      result.set(name, humanAutoOrder[stableHash(name) % humanAutoOrder.length]);
     }
-  });
+  }
 
   return result;
 }
@@ -121,6 +149,7 @@ export function resolveCommentColorKey(
   mode: CommentColorMode,
   authorColorMap: Map<string, ReviewerColorKey>,
   customColors: Record<string, string>,
+  aiColor: ReviewerColorKey = AI_DEFAULT_COLOR,
 ): ReviewerColorKey {
   if (mode === 'category') {
     return CATEGORY_TO_COLOR_KEY[comment.category || 'revision'] || 'amber';
@@ -128,6 +157,7 @@ export function resolveCommentColorKey(
   const name = normalizeAuthorName(comment.author);
   const explicit = customColors[name];
   if (isValidReviewerColorKey(explicit)) return explicit;
+  if (isAiReviewerName(name)) return aiColor;
   const mapped = authorColorMap.get(name);
   if (mapped) return mapped;
   return REVIEWER_PALETTE[stableHash(name) % REVIEWER_PALETTE.length].key;

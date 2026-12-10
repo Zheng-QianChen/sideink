@@ -42,6 +42,8 @@ export interface I18nDict {
   optCommentColor: string;
   optColorByAuthor: string;
   optColorByCategory: string;
+  optAiRole: string;
+  aiRoleDefaultName: string;
   reviewerPickerTitle: (name: string) => string;
   reviewerChipColorTip: string;
   reviewerChipFilterTip: string;
@@ -184,6 +186,8 @@ const ZH: I18nDict = {
   optCommentColor: '批注配色',
   optColorByAuthor: '按审阅人',
   optColorByCategory: '按类型',
+  optAiRole: 'AI 专属角色',
+  aiRoleDefaultName: 'AI 审稿人',
   reviewerPickerTitle: (name) => `为「${name}」选色`,
   reviewerChipColorTip: '点击色点切换该审阅人颜色',
   reviewerChipFilterTip: '点击筛选该审阅人的批注（再点显示全部）',
@@ -332,6 +336,8 @@ const EN: I18nDict = {
   optCommentColor: 'Comment Colors',
   optColorByAuthor: 'By Reviewer',
   optColorByCategory: 'By Category',
+  optAiRole: 'AI Reviewer Role',
+  aiRoleDefaultName: 'AI Reviewer',
   reviewerPickerTitle: (name) => `Color for ${name}`,
   reviewerChipColorTip: 'Click dot to change reviewer color',
   reviewerChipFilterTip: 'Click to filter by this reviewer (click again for all)',

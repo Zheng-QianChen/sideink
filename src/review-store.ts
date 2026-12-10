@@ -76,6 +76,8 @@ export interface UiPrefs {
   commentColorMode: CommentColorMode;
   reviewerColors: Record<string, string>;
   currentAuthor: string;
+  aiAuthorName: string;
+  aiReviewerColor: string;
   markupTheme: 'word-red' | 'red-blue';
   uiTheme: UiTheme;
   language: UiLanguage;
@@ -255,6 +257,8 @@ const DEFAULT_UI_PREFS: UiPrefs = {
   commentColorMode: 'author',
   reviewerColors: {},
   currentAuthor: '',
+  aiAuthorName: '',
+  aiReviewerColor: 'teal',
   markupTheme: 'word-red',
   uiTheme: 'auto',
   language: 'auto',
@@ -287,6 +291,9 @@ function sanitizeUiPrefs(raw: unknown): UiPrefs {
     }
   }
   const currentAuthor = typeof obj.currentAuthor === 'string' ? obj.currentAuthor.trim().slice(0, 40) : '';
+  const aiAuthorName = typeof obj.aiAuthorName === 'string' ? obj.aiAuthorName.trim().slice(0, 40) : '';
+  const aiReviewerColor =
+    typeof obj.aiReviewerColor === 'string' && validColorKeys.has(obj.aiReviewerColor) ? obj.aiReviewerColor : 'teal';
   return {
     zoomPercent: z,
     fontSerif: typeof obj.fontSerif === 'boolean' ? obj.fontSerif : true,
@@ -294,6 +301,8 @@ function sanitizeUiPrefs(raw: unknown): UiPrefs {
     commentColorMode,
     reviewerColors,
     currentAuthor,
+    aiAuthorName,
+    aiReviewerColor,
     markupTheme: obj.markupTheme === 'red-blue' ? 'red-blue' : 'word-red',
     uiTheme,
     language,

@@ -34,6 +34,7 @@ import {
   type TocHeading,
 } from './markdown-renderer.js';
 import {
+  AI_DEFAULT_COLOR,
   buildAuthorColorMap,
   normalizeAuthorName,
   resolveCommentColorKey,
@@ -59,6 +60,7 @@ export interface LiveOverlayConfig {
   showResolved: boolean;
   commentColorMode: CommentColorMode;
   reviewerColors: Record<string, string>;
+  aiReviewerColor: ReviewerColorKey;
   authorFilter: string | null;
   activeCommentId: string | null;
   activeRevId: string | null;
@@ -122,6 +124,7 @@ const defaultOverlay: LiveOverlayConfig = {
   showResolved: false,
   commentColorMode: 'author',
   reviewerColors: {},
+  aiReviewerColor: AI_DEFAULT_COLOR,
   authorFilter: null,
   activeCommentId: null,
   activeRevId: null,
@@ -942,9 +945,11 @@ function buildDecorations(state: EditorState, revisions: RevisionHunk[]): DecoFi
     activeRevisions.find((h) => h.newText && h.newStart <= from && to <= h.newEnd);
 
   // Locate comment anchors (exact + deleted-text tombstone pin recovery!)
+  const aiColor = cfg.aiReviewerColor || AI_DEFAULT_COLOR;
   const authorColorMap = buildAuthorColorMap(
     cfg.comments.map((c) => c.author),
     cfg.reviewerColors || {},
+    aiColor,
   );
   const resolvedComments: Array<{ comment: ReviewCommentUI; anchor: ResolvedCommentAnchor; colorKey: ReviewerColorKey }> = [];
   const visibleComments = cfg.comments.filter(
@@ -954,7 +959,7 @@ function buildDecorations(state: EditorState, revisions: RevisionHunk[]): DecoFi
   );
   for (const c of visibleComments) {
     const anchor = resolveCommentAnchorInMarkdown(fullText, c, revisions);
-    const colorKey = resolveCommentColorKey(c, cfg.commentColorMode || 'author', authorColorMap, cfg.reviewerColors || {});
+    const colorKey = resolveCommentColorKey(c, cfg.commentColorMode || 'author', authorColorMap, cfg.reviewerColors || {}, aiColor);
     resolvedComments.push({ comment: c, anchor, colorKey });
     anchorMap.set(c.id, anchor);
   }

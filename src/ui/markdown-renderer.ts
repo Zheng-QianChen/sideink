@@ -2,10 +2,12 @@ import { marked } from 'marked';
 import katex from 'katex';
 import type { RevisionHunk } from '../shared/diff-engine.js';
 import {
+  AI_DEFAULT_COLOR,
   buildAuthorColorMap,
   normalizeAuthorName,
   resolveCommentColorKey,
   type CommentColorMode,
+  type ReviewerColorKey,
 } from './reviewer-colors.js';
 
 export type RevisionHunkUI = RevisionHunk;
@@ -617,6 +619,7 @@ export function applyCommentHighlights(
   colorOptions?: {
     mode?: CommentColorMode;
     reviewerColors?: Record<string, string>;
+    aiReviewerColor?: ReviewerColorKey;
     authorFilter?: string | null;
   },
 ): ApplyCommentsResult {
@@ -625,10 +628,12 @@ export function applyCommentHighlights(
   const anchorOrder = new Map<string, number>();
   const mode = colorOptions?.mode || 'author';
   const customColors = colorOptions?.reviewerColors || {};
+  const aiColor = colorOptions?.aiReviewerColor || AI_DEFAULT_COLOR;
   const authorFilter = colorOptions?.authorFilter || null;
   const authorColorMap = buildAuthorColorMap(
     comments.map((c) => c.author),
     customColors,
+    aiColor,
   );
   const visible = comments.filter(
     (c) =>
@@ -637,7 +642,7 @@ export function applyCommentHighlights(
   );
 
   const getColorKey = (comment: ReviewCommentUI) =>
-    resolveCommentColorKey(comment, mode, authorColorMap, customColors);
+    resolveCommentColorKey(comment, mode, authorColorMap, customColors, aiColor);
 
   const createDeletedPin = (comment: ReviewCommentUI): HTMLSpanElement => {
     const colorKey = getColorKey(comment);

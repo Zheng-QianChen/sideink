@@ -1,7 +1,7 @@
 {
   "name": "md-review",
   "displayName": "MarkReview",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "MarkReview — Word-style academic Markdown live reviewer: Obsidian Live Preview, live Track Changes (accept/reject), clean sidecar margin comments, offline KaTeX math, bilingual UI (zh/en), and Word (.docx) / LaTeX (.tex) export with native annotations.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
