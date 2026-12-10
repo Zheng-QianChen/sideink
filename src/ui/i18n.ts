@@ -49,6 +49,21 @@ export interface I18nDict {
   reviewerChipFilterTip: string;
   composerAuthorLabel: string;
   composerAuthorPlaceholder: string;
+  figRefreshTitle: string;
+  figAnnotateLabel: string;
+  figAnnotateTitle: string;
+  figModalRect: string;
+  figModalPoint: string;
+  figModalRefresh: string;
+  figModalDragTip: string;
+  figModalPlaceholder: string;
+  figModalSnapshotHint: string;
+  figModalSave: string;
+  figModalNeedRegion: string;
+  figBadgeZoom: string;
+  figBadgeUpdated: string;
+  figRefreshedToast: (name: string) => string;
+  figAutoRefreshedToast: (n: number) => string;
   optAutoSave: string;
   optOn: string;
   optOff: string;
@@ -193,6 +208,21 @@ const ZH: I18nDict = {
   reviewerChipFilterTip: '点击筛选该审阅人的批注（再点显示全部）',
   composerAuthorLabel: '审阅人',
   composerAuthorPlaceholder: '输入姓名（如：作者 / 导师 / 审稿人）',
+  figRefreshTitle: '从磁盘重新加载此图（AI 改图后刷新）',
+  figAnnotateLabel: '标注',
+  figAnnotateTitle: '框选标注图片 (Ctrl/⌘ + 左键)',
+  figModalRect: '框选矩形',
+  figModalPoint: '落点标记',
+  figModalRefresh: '刷新原图',
+  figModalDragTip: '在左侧图片上拖拽框选需要修改的区域（或点击落点）',
+  figModalPlaceholder: '写下对图片框选区域的修改建议（如：图例遮挡了柱子，建议移至右上角）...',
+  figModalSnapshotHint: '自动保存带框快照至 .md-review/annotated/ 供 AI 直观查看（不改原图）',
+  figModalSave: '保存图片批注',
+  figModalNeedRegion: '请先在左侧图片上拖拽框选或点击标记区域',
+  figBadgeZoom: '放大查看',
+  figBadgeUpdated: '图已更新',
+  figRefreshedToast: (name) => `已刷新图片：${name}`,
+  figAutoRefreshedToast: (n) => `检测到 ${n} 张图片更新，已自动刷新`,
   optAutoSave: '自动保存',
   optOn: '开',
   optOff: '关',
@@ -343,6 +373,21 @@ const EN: I18nDict = {
   reviewerChipFilterTip: 'Click to filter by this reviewer (click again for all)',
   composerAuthorLabel: 'Reviewer',
   composerAuthorPlaceholder: 'Reviewer name (e.g. Author / Advisor)',
+  figRefreshTitle: 'Reload figure from disk (refresh after AI edits)',
+  figAnnotateLabel: 'Annotate',
+  figAnnotateTitle: 'Annotate figure region (Ctrl/⌘ + Click)',
+  figModalRect: 'Box Select',
+  figModalPoint: 'Pin Point',
+  figModalRefresh: 'Refresh Image',
+  figModalDragTip: 'Drag on the image to draw a box around the region (or click to drop a pin)',
+  figModalPlaceholder: 'Describe what to revise in this figure region (Ctrl+Enter to save)...',
+  figModalSnapshotHint: 'Saves boxed snapshot to .md-review/annotated/ for AI visual inspection (original stays untouched)',
+  figModalSave: 'Save Figure Note',
+  figModalNeedRegion: 'Drag a box or click a point on the image first',
+  figBadgeZoom: 'Inspect',
+  figBadgeUpdated: 'Figure updated',
+  figRefreshedToast: (name) => `Refreshed figure: ${name}`,
+  figAutoRefreshedToast: (n) => `Detected ${n} updated figure${n === 1 ? '' : 's'} — refreshed`,
   optAutoSave: 'Auto-Save',
   optOn: 'On',
   optOff: 'Off',

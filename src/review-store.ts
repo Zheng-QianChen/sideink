@@ -15,6 +15,19 @@ export interface CommentReply {
   createdAt: string;
 }
 
+export interface ImageAnchor {
+  src: string;
+  kind: 'rect' | 'point';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  naturalWidth?: number;
+  naturalHeight?: number;
+  annotatedImagePath?: string;
+  imageMtimeMs?: number;
+}
+
 export interface ReviewComment {
   id: string;
   quote: string;
@@ -29,6 +42,7 @@ export interface ReviewComment {
   createdAt: string;
   updatedAt: string;
   replies: CommentReply[];
+  imageAnchor?: ImageAnchor;
 }
 
 export interface BaselineSnapshot {
@@ -450,12 +464,16 @@ export function loadOrInitSidecar(mdFilePath: string, currentContent?: string): 
       const parsed = JSON.parse(raw) as Partial<ReviewSidecarData>;
       const now = new Date().toISOString();
       const normalizedComments = Array.isArray(parsed.comments)
-        ? parsed.comments.map((c) => ({
-            ...c,
-            category: sanitizeCategory(c.category),
-            status: (c.status === 'resolved' ? 'resolved' : 'open') as CommentStatus,
-            replies: Array.isArray(c.replies) ? c.replies : [],
-          }))
+        ? parsed.comments.map((c) => {
+            const cleanAnchor = sanitizeImageAnchor(c.imageAnchor);
+            return {
+              ...c,
+              category: sanitizeCategory(c.category),
+              status: (c.status === 'resolved' ? 'resolved' : 'open') as CommentStatus,
+              replies: Array.isArray(c.replies) ? c.replies : [],
+              ...(cleanAnchor ? { imageAnchor: cleanAnchor } : {}),
+            };
+          })
         : [];
       return {
         version: 1,
@@ -852,20 +870,232 @@ function findImageRecursively(rootDir: string, fileName: string, maxDepth = 4): 
   return walk(rootDir, 0);
 }
 
-/**
- * Resolves and loads a single local image referenced by a Markdown paper into a data: URI.
- * Supports:
- * - Relative paths (including `../figures/...`, spaces, `%20`, Windows backslashes)
- * - Absolute paths (`file:///...` or `C:\...` / `/...`)
- * - Obsidian wikilink filenames (`![[fig1.png]]` searched in paper dir, assets/figures/images, workspace)
- * - High-DPI academic figures up to 10 MiB (strictly allowlisted image extensions only!)
- */
-export function loadLocalImageDataUri(
+const MAX_ON_DEMAND_IMAGE_BYTES = 10 * 1024 * 1024;
+
+export function sanitizeImageAnchor(raw: unknown): ImageAnchor | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const src = typeof obj.src === 'string' ? obj.src.trim() : '';
+  if (!src) return undefined;
+  const clamp01 = (v: unknown, fallback: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : fallback;
+  const kind: 'rect' | 'point' = obj.kind === 'point' ? 'point' : 'rect';
+  const x = clamp01(obj.x, 0);
+  const y = clamp01(obj.y, 0);
+  const w = kind === 'point' ? 0 : Math.min(1 - x, clamp01(obj.w, 0));
+  const h = kind === 'point' ? 0 : Math.min(1 - y, clamp01(obj.h, 0));
+  const naturalWidth =
+    typeof obj.naturalWidth === 'number' && Number.isFinite(obj.naturalWidth) && obj.naturalWidth > 0
+      ? Math.round(obj.naturalWidth)
+      : undefined;
+  const naturalHeight =
+    typeof obj.naturalHeight === 'number' && Number.isFinite(obj.naturalHeight) && obj.naturalHeight > 0
+      ? Math.round(obj.naturalHeight)
+      : undefined;
+  const imageMtimeMs =
+    typeof obj.imageMtimeMs === 'number' && Number.isFinite(obj.imageMtimeMs) && obj.imageMtimeMs > 0
+      ? Math.round(obj.imageMtimeMs)
+      : undefined;
+  let annotatedImagePath: string | undefined;
+  if (typeof obj.annotatedImagePath === 'string') {
+    const cleanRel = obj.annotatedImagePath.replace(/\\/g, '/').trim();
+    if (/^annotated\/[A-Za-z0-9_-]+\.png$/i.test(cleanRel)) {
+      annotatedImagePath = cleanRel;
+    }
+  }
+  return {
+    src,
+    kind,
+    x: Number(x.toFixed(4)),
+    y: Number(y.toFixed(4)),
+    w: Number(w.toFixed(4)),
+    h: Number(h.toFixed(4)),
+    ...(naturalWidth ? { naturalWidth } : {}),
+    ...(naturalHeight ? { naturalHeight } : {}),
+    ...(annotatedImagePath ? { annotatedImagePath } : {}),
+    ...(imageMtimeMs ? { imageMtimeMs } : {}),
+  };
+}
+
+export function describeImageRegion(anchor: ImageAnchor, lang: 'zh-CN' | 'en' = 'zh-CN'): string {
+  if (anchor.kind === 'rect' && anchor.w <= 0.001 && anchor.h <= 0.001) {
+    return lang === 'en' ? 'Full figure' : '整图';
+  }
+  const cx = anchor.kind === 'point' ? anchor.x : anchor.x + anchor.w / 2;
+  const cy = anchor.kind === 'point' ? anchor.y : anchor.y + anchor.h / 2;
+  const col = cx < 0.33 ? 0 : cx > 0.67 ? 2 : 1;
+  const row = cy < 0.33 ? 0 : cy > 0.67 ? 2 : 1;
+  if (lang === 'en') {
+    const grid = [
+      ['top-left', 'top-center', 'top-right'],
+      ['middle-left', 'center', 'middle-right'],
+      ['bottom-left', 'bottom-center', 'bottom-right'],
+    ];
+    return grid[row][col];
+  }
+  const grid = [
+    ['左上区域', '中上区域', '右上区域'],
+    ['左侧区域', '中央区域', '右侧区域'],
+    ['左下区域', '中下区域', '右下区域'],
+  ];
+  return grid[row][col];
+}
+
+export function resolveAnnotatedImageAbsPath(mdFilePath: string, relPath: string | undefined): string | null {
+  if (!relPath) return null;
+  const cleanRel = relPath.replace(/\\/g, '/').trim();
+  if (!/^annotated\/[A-Za-z0-9_-]+\.png$/i.test(cleanRel)) return null;
+  const dir = path.dirname(path.resolve(mdFilePath));
+  const reviewDir = path.join(dir, '.md-review');
+  const abs = path.resolve(reviewDir, cleanRel);
+  if (!isPathWithinRoots(abs, [reviewDir])) return null;
+  return abs;
+}
+
+export function saveAnnotatedImageSnapshot(
+  mdFilePath: string,
+  commentId: string,
+  dataUri: string,
+): string | null {
+  const m = dataUri.match(/^data:image\/png;base64,([A-Za-z0-9+/=\s]+)$/);
+  if (!m) return null;
+  const buf = Buffer.from(m[1], 'base64');
+  if (buf.length === 0 || buf.length > 4 * 1024 * 1024) return null;
+  if (!isCompleteImageBuffer(buf, '.png')) return null;
+  const safeId = commentId.replace(/[^A-Za-z0-9_-]/g, '');
+  if (!safeId) return null;
+  const dir = path.dirname(path.resolve(mdFilePath));
+  const annotatedDir = path.join(dir, '.md-review', 'annotated');
+  fs.mkdirSync(annotatedDir, { recursive: true });
+  const target = path.join(annotatedDir, `${safeId}.png`);
+  const tmpPath = `${target}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, buf);
+    fs.renameSync(tmpPath, target);
+  } finally {
+    if (fs.existsSync(tmpPath)) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  }
+  return `annotated/${safeId}.png`;
+}
+
+export function deleteAnnotatedImageSnapshot(mdFilePath: string, relPath: string | undefined): void {
+  const abs = resolveAnnotatedImageAbsPath(mdFilePath, relPath);
+  if (abs && fs.existsSync(abs)) {
+    try {
+      fs.unlinkSync(abs);
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+}
+
+function readBufferWithRetrySync(filePath: string): Buffer {
+  const retryCodes = new Set(['EPERM', 'EBUSY', 'EACCES']);
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      return fs.readFileSync(filePath);
+    } catch (err: unknown) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (!code || !retryCodes.has(code) || attempt === 3) break;
+      sleepSync(25 * (attempt + 1));
+    }
+  }
+  throw lastErr;
+}
+
+export function isCompleteImageBuffer(buf: Buffer, ext: string): boolean {
+  if (!buf || buf.length === 0) return false;
+  const e = ext.toLowerCase();
+  if (e === '.png') {
+    if (buf.length < 24) return false;
+    // PNG magic bytes: 89 50 4E 47 0D 0A 1A 0A
+    if (buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) return false;
+    const tail = buf.subarray(Math.max(0, buf.length - 32));
+    return tail.includes(Buffer.from('IEND', 'ascii'));
+  }
+  if (e === '.jpg' || e === '.jpeg') {
+    if (buf.length < 16) return false;
+    if (buf[0] !== 0xff || buf[1] !== 0xd8) return false;
+    const tail = buf.subarray(Math.max(0, buf.length - 64));
+    for (let i = tail.length - 2; i >= 0; i--) {
+      if (tail[i] === 0xff && tail[i + 1] === 0xd9) return true;
+    }
+    return false;
+  }
+  if (e === '.svg') {
+    const tailStr = buf.subarray(Math.max(0, buf.length - 512)).toString('utf8');
+    return /<\/svg\s*>/i.test(tailStr);
+  }
+  if (e === '.webp') {
+    return buf.length >= 16 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+  }
+  if (e === '.gif') {
+    return buf.length >= 14 && buf.subarray(0, 4).toString('ascii') === 'GIF8' && buf[buf.length - 1] === 0x3b;
+  }
+  return true;
+}
+
+export function extractImageSourcesFromMarkdown(content: string): string[] {
+  const foundSources = new Set<string>();
+  for (const m of content.matchAll(/!\[[^\]]*\]\((?:<([^>\n]+)>|([^\n)]+?))(?:\s+["'][^"']*["'])?\)/g)) {
+    const src = (m[1] || m[2] || '').trim();
+    if (src) foundSources.add(src);
+  }
+  for (const m of content.matchAll(/!\[\[([^\]|\n]+)(?:\|[^\]]*)?\]\]/g)) {
+    const src = m[1].trim();
+    if (src) foundSources.add(src);
+  }
+  for (const m of content.matchAll(/<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi)) {
+    const src = m[1].trim();
+    if (src) foundSources.add(src);
+  }
+  return Array.from(foundSources);
+}
+
+export function getImageFingerprints(
+  mdFilePath: string,
+  rawSources: string[],
+  workspaceRoot?: string,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const seen = new Set<string>();
+  for (const rawSrc of rawSources) {
+    if (!rawSrc || seen.has(rawSrc) || /^(https?:|data:|blob:)/i.test(rawSrc)) continue;
+    seen.add(rawSrc);
+    const resolved = resolveLocalImageFilePath(mdFilePath, rawSrc, workspaceRoot);
+    if (!resolved.foundPath) continue;
+    try {
+      const stat = fs.statSync(resolved.foundPath);
+      if (stat.size > 0) {
+        out[rawSrc] = `${Math.round(stat.mtimeMs)}:${stat.size}`;
+      }
+    } catch {
+      // ignore transient stat error while script is rewriting
+    }
+  }
+  return out;
+}
+
+export function resolveLocalImageFilePath(
   mdFilePath: string,
   rawImageSrc: string,
   workspaceRoot?: string,
-  maxBytesLimit = 10 * 1024 * 1024,
-): { ok: true; dataUri: string; resolvedPath: string; sizeBytes: number } | { ok: false; reason: string } {
+): {
+  foundPath: string | null;
+  blockedOutsideWorkspace: boolean;
+  errorReason?: string;
+  inlineDataUri?: string;
+  cleaned: string;
+  firstCandidate: string;
+} {
   const cleaned = rawImageSrc
     .trim()
     .replace(/^<|>$/g, '')
@@ -874,15 +1104,15 @@ export function loadLocalImageDataUri(
     .split('?')[0]
     .trim();
 
-  if (!cleaned) return { ok: false, reason: '图片路径为空' };
+  if (!cleaned) return { foundPath: null, blockedOutsideWorkspace: false, errorReason: '图片路径为空', cleaned, firstCandidate: '' };
   if (/^data:image\//i.test(cleaned)) {
-    return { ok: true, dataUri: cleaned, resolvedPath: 'data:', sizeBytes: cleaned.length };
+    return { foundPath: null, blockedOutsideWorkspace: false, inlineDataUri: cleaned, cleaned, firstCandidate: 'data:' };
   }
   if (/^https?:\/\//i.test(cleaned)) {
-    return { ok: false, reason: `离线安全策略不支持加载远程图片：${cleaned}` };
+    return { foundPath: null, blockedOutsideWorkspace: false, errorReason: `离线安全策略不支持加载远程图片：${cleaned}`, cleaned, firstCandidate: cleaned };
   }
   if (isUncOrNetworkPath(cleaned)) {
-    return { ok: false, reason: '安全策略禁止加载网络/UNC 路径图片' };
+    return { foundPath: null, blockedOutsideWorkspace: false, errorReason: '安全策略禁止加载网络/UNC 路径图片', cleaned, firstCandidate: cleaned };
   }
 
   let decoded = cleaned;
@@ -892,10 +1122,9 @@ export function loadLocalImageDataUri(
     decoded = cleaned;
   }
   if (isUncOrNetworkPath(decoded)) {
-    return { ok: false, reason: '安全策略禁止加载网络/UNC 路径图片' };
+    return { foundPath: null, blockedOutsideWorkspace: false, errorReason: '安全策略禁止加载网络/UNC 路径图片', cleaned, firstCandidate: cleaned };
   }
 
-  // Strip local file:/// URI prefix if present
   if (/^file:\/\/\//i.test(decoded)) {
     decoded = decoded.replace(/^file:\/\/\//i, '');
     if (!/^[A-Za-z]:/.test(decoded)) decoded = '/' + decoded;
@@ -903,13 +1132,13 @@ export function loadLocalImageDataUri(
     decoded = decoded.replace(/^file:\/\/localhost\//i, '');
     if (!/^[A-Za-z]:/.test(decoded)) decoded = '/' + decoded;
   } else if (/^file:\/\//i.test(decoded)) {
-    return { ok: false, reason: '安全策略禁止加载远程 file:// 主机图片' };
+    return { foundPath: null, blockedOutsideWorkspace: false, errorReason: '安全策略禁止加载远程 file:// 主机图片', cleaned, firstCandidate: cleaned };
   }
 
   const normalizedRel = decoded.replace(/\//g, path.sep).replace(/\\/g, path.sep);
   const paperDir = path.dirname(assertMarkdownPath(mdFilePath));
   const wsDir = workspaceRoot && fs.existsSync(workspaceRoot) ? path.resolve(workspaceRoot) : paperDir;
-  const allowedRoots = [paperDir, wsDir];
+  const allowedRoots = Array.from(new Set([paperDir, wsDir]));
 
   const candidates: string[] = [];
   if (path.isAbsolute(normalizedRel)) {
@@ -919,7 +1148,6 @@ export function loadLocalImageDataUri(
     if (wsDir !== paperDir) {
       candidates.push(path.resolve(wsDir, normalizedRel));
     }
-    // Common academic & Obsidian attachment folders
     for (const sub of ['assets', 'images', 'figures', 'figs', 'img', 'media', 'attachments']) {
       candidates.push(path.resolve(paperDir, sub, normalizedRel));
       if (wsDir !== paperDir) {
@@ -945,7 +1173,6 @@ export function loadLocalImageDataUri(
     }
   }
 
-  // Obsidian-style fallback: search by basename inside paperDir / workspaceRoot
   if (!foundPath && !path.isAbsolute(normalizedRel)) {
     const baseName = path.basename(normalizedRel);
     const hit =
@@ -956,11 +1183,28 @@ export function loadLocalImageDataUri(
     }
   }
 
+  return { foundPath, blockedOutsideWorkspace, cleaned, firstCandidate: candidates[0] || cleaned };
+}
+
+export function loadLocalImageDataUri(
+  mdFilePath: string,
+  rawSrc: string,
+  workspaceRoot?: string,
+  maxBytesLimit = MAX_ON_DEMAND_IMAGE_BYTES,
+): { ok: true; dataUri: string; resolvedPath: string; sizeBytes: number; mtimeMs: number } | { ok: false; reason: string; incomplete?: boolean } {
+  const { foundPath, blockedOutsideWorkspace, errorReason, inlineDataUri, cleaned, firstCandidate } =
+    resolveLocalImageFilePath(mdFilePath, rawSrc, workspaceRoot);
+  if (inlineDataUri) {
+    return { ok: true, dataUri: inlineDataUri, resolvedPath: 'data:', sizeBytes: inlineDataUri.length, mtimeMs: 0 };
+  }
+  if (errorReason) {
+    return { ok: false, reason: errorReason };
+  }
   if (!foundPath) {
     if (blockedOutsideWorkspace) {
       return { ok: false, reason: `安全策略阻止访问工作区目录之外的图片：${cleaned}` };
     }
-    return { ok: false, reason: `找不到本地图片文件（已查找：${candidates[0] || cleaned}）` };
+    return { ok: false, reason: `找不到本地图片文件（已查找：${firstCandidate}）` };
   }
 
   const ext = path.extname(foundPath).toLowerCase();
@@ -969,17 +1213,48 @@ export function loadLocalImageDataUri(
     return { ok: false, reason: `不支持的图片格式：${ext || '(无扩展名)'}` };
   }
 
-  const stat = fs.statSync(foundPath);
-  if (stat.size > maxBytesLimit) {
-    return { ok: false, reason: `图片过大（${(stat.size / 1024 / 1024).toFixed(1)} MiB，上限 ${(maxBytesLimit / 1024 / 1024).toFixed(1)} MiB）` };
+  // Retry cleanly if an external plotting script (e.g. matplotlib plt.savefig) is mid-write on Windows!
+  let buf: Buffer | null = null;
+  let mtimeMs = 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(foundPath);
+    } catch (err) {
+      if (attempt < 2) {
+        sleepSync(40 * (attempt + 1));
+        continue;
+      }
+      return { ok: false, reason: `读取图片状态失败：${String(err)}` };
+    }
+    if (stat.size > maxBytesLimit) {
+      return { ok: false, reason: `图片过大（${(stat.size / 1024 / 1024).toFixed(1)} MiB，上限 ${(maxBytesLimit / 1024 / 1024).toFixed(1)} MiB）` };
+    }
+    try {
+      const candidate = readBufferWithRetrySync(foundPath);
+      if (isCompleteImageBuffer(candidate, ext)) {
+        buf = candidate;
+        mtimeMs = Math.round(stat.mtimeMs);
+        break;
+      }
+    } catch (err) {
+      if (attempt === 2) {
+        return { ok: false, reason: `读取图片失败（可能正被外部程序写入）：${String(err)}`, incomplete: true };
+      }
+    }
+    if (attempt < 2) sleepSync(60 * (attempt + 1));
   }
 
-  const buf = fs.readFileSync(foundPath);
+  if (!buf) {
+    return { ok: false, reason: `图片文件正在写入或内容不完整，请稍后刷新：${path.basename(foundPath)}`, incomplete: true };
+  }
+
   return {
     ok: true,
     dataUri: `data:${mime};base64,${buf.toString('base64')}`,
     resolvedPath: foundPath,
     sizeBytes: buf.length,
+    mtimeMs,
   };
 }
 
@@ -989,20 +1264,7 @@ export function loadLocalImageDataUri(
  */
 export function resolveLocalImages(mdFilePath: string, content: string, workspaceRoot?: string): Record<string, string> {
   const imgMap: Record<string, string> = {};
-  const foundSources = new Set<string>();
-
-  for (const m of content.matchAll(/!\[[^\]]*\]\((?:<([^>\n]+)>|([^\n)]+?))(?:\s+["'][^"']*["'])?\)/g)) {
-    const src = (m[1] || m[2] || '').trim();
-    if (src) foundSources.add(src);
-  }
-  for (const m of content.matchAll(/!\[\[([^\]|\n]+)(?:\|[^\]]*)?\]\]/g)) {
-    const src = m[1].trim();
-    if (src) foundSources.add(src);
-  }
-  for (const m of content.matchAll(/<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi)) {
-    const src = m[1].trim();
-    if (src) foundSources.add(src);
-  }
+  const foundSources = extractImageSourcesFromMarkdown(content);
 
   let totalBytes = 0;
   for (const rawSrc of foundSources) {

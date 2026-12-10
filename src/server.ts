@@ -15,6 +15,10 @@ import {
   acceptSingleRevision,
   assertMarkdownPath,
   computeRevisions,
+  deleteAnnotatedImageSnapshot,
+  describeImageRegion,
+  extractImageSourcesFromMarkdown,
+  getImageFingerprints,
   getSidecarMtimeMs,
   getSidecarPath,
   listWorkspaceMarkdownFiles,
@@ -28,8 +32,12 @@ import {
   recordOpenedFile,
   rejectAllRevisions,
   rejectSingleRevision,
+  resolveAnnotatedImageAbsPath,
+  resolveLocalImageFilePath,
   resolveLocalImages,
   sanitizeCategory,
+  sanitizeImageAnchor,
+  saveAnnotatedImageSnapshot,
   saveBaselineSnapshot,
   saveDocumentContent,
   saveSidecar,
@@ -155,6 +163,11 @@ function buildDocumentPayload(
   const revisions = computeRevisions(sidecar.baseline.content, content);
   const bibliography = loadBibliography(absPath, frontmatter, resolved.workspaceRoot);
   const images = includeImages ? resolveLocalImages(absPath, content, resolved.workspaceRoot) : undefined;
+  const imageVersions = getImageFingerprints(
+    absPath,
+    extractImageSourcesFromMarkdown(content),
+    resolved.workspaceRoot,
+  );
   const files = includeFiles ? listWorkspaceMarkdownFiles(resolved.workspaceRoot, 120) : undefined;
   const updatedGlobal = readGlobalState();
   const sidecarMtimeMs = getSidecarMtimeMs(absPath);
@@ -179,6 +192,7 @@ function buildDocumentPayload(
     comments: sidecar.comments,
     bibliography,
     ...(images !== undefined ? { images } : {}),
+    imageVersions,
     ...(files !== undefined ? { files } : {}),
     recentFiles: updatedGlobal.recentFiles.filter((f) => fs.existsSync(f)),
     uiPrefs: updatedGlobal.uiPrefs,
@@ -239,9 +253,14 @@ const uiHandlers: Record<string, UiHandlerFn> = {
       // ignore missing file
     }
     const sidecarMtimeMs = getSidecarMtimeMs(abs);
+    const workspaceRoot = typeof args.workspaceRoot === 'string' ? args.workspaceRoot : undefined;
+    const rawSrcs = Array.isArray(args.imageSrcs)
+      ? args.imageSrcs.filter((x): x is string => typeof x === 'string')
+      : [];
+    const imageFingerprints = rawSrcs.length > 0 ? getImageFingerprints(abs, rawSrcs, workspaceRoot) : {};
     return {
       content: [{ type: 'text', text: 'ok' }],
-      structuredContent: { mtimeMs, sidecarMtimeMs },
+      structuredContent: { mtimeMs, sidecarMtimeMs, imageFingerprints },
     };
   },
 
@@ -258,8 +277,14 @@ const uiHandlers: Record<string, UiHandlerFn> = {
     const { absPath, content } = readMarkdownFile(String(args.filePath || ''));
     const sidecar = loadOrInitSidecar(absPath, content);
     const now = new Date().toISOString();
+    const id = makeId('c');
+    const cleanAnchor = sanitizeImageAnchor(args.imageAnchor);
+    if (cleanAnchor && typeof args.annotatedImageDataUri === 'string' && args.annotatedImageDataUri) {
+      const savedRel = saveAnnotatedImageSnapshot(absPath, id, args.annotatedImageDataUri);
+      if (savedRel) cleanAnchor.annotatedImagePath = savedRel;
+    }
     const comment = {
-      id: makeId('c'),
+      id,
       quote: String(args.quote || '').trim(),
       prefix: typeof args.prefix === 'string' ? args.prefix : '',
       suffix: typeof args.suffix === 'string' ? args.suffix : '',
@@ -272,6 +297,7 @@ const uiHandlers: Record<string, UiHandlerFn> = {
       createdAt: now,
       updatedAt: now,
       replies: [],
+      ...(cleanAnchor ? { imageAnchor: cleanAnchor } : {}),
     };
     sidecar.comments.push(comment);
     const sidecarMtimeMs = saveSidecar(absPath, sidecar);
@@ -302,6 +328,10 @@ const uiHandlers: Record<string, UiHandlerFn> = {
   async review_delete_comment(args) {
     const { absPath, content } = readMarkdownFile(String(args.filePath || ''));
     const sidecar = loadOrInitSidecar(absPath, content);
+    const removed = sidecar.comments.find((c) => c.id === args.commentId);
+    if (removed?.imageAnchor?.annotatedImagePath) {
+      deleteAnnotatedImageSnapshot(absPath, removed.imageAnchor.annotatedImagePath);
+    }
     sidecar.comments = sidecar.comments.filter((c) => c.id !== args.commentId);
     const sidecarMtimeMs = saveSidecar(absPath, sidecar);
     return {
@@ -527,7 +557,7 @@ process.on('SIGTERM', () => {
 
 const server = new McpServer({
   name: 'markreview',
-  version: '0.6.4',
+  version: '0.7.0',
 });
 
 async function buildFirstRunOnboardingHint(): Promise<{
@@ -760,7 +790,29 @@ server.registerTool(
 
     for (const c of capped) {
       lines.push(`- [${c.id}] (${c.category} | ${c.status}) @ ${c.headingContext || '正文'} (约第 ${c.lineHint || '?'} 行)`);
-      lines.push(`  锚点原文: "${c.quote.slice(0, 200)}"`);
+      if (c.imageAnchor) {
+        const a = c.imageAnchor;
+        const resolvedImg = resolveLocalImageFilePath(absPath, a.src);
+        const regionZh = describeImageRegion(a, 'zh-CN');
+        const regionEn = describeImageRegion(a, 'en');
+        const pct =
+          a.kind === 'point'
+            ? `point(${(a.x * 100).toFixed(1)}%, ${(a.y * 100).toFixed(1)}%)`
+            : `rect(x=${(a.x * 100).toFixed(1)}%, y=${(a.y * 100).toFixed(1)}%, w=${(a.w * 100).toFixed(1)}%, h=${(a.h * 100).toFixed(1)}%)`;
+        const pxStr =
+          a.naturalWidth && a.naturalHeight
+            ? a.kind === 'point'
+              ? ` | px(${Math.round(a.x * a.naturalWidth)}, ${Math.round(a.y * a.naturalHeight)}) of ${a.naturalWidth}x${a.naturalHeight}`
+              : ` | px[${Math.round(a.x * a.naturalWidth)}, ${Math.round(a.y * a.naturalHeight)}, ${Math.round((a.x + a.w) * a.naturalWidth)}, ${Math.round((a.y + a.h) * a.naturalHeight)}] of ${a.naturalWidth}x${a.naturalHeight}`
+            : '';
+        lines.push(`  图片锚点: "${a.src}"${resolvedImg.foundPath ? ` (${resolvedImg.foundPath})` : ''} — ${regionZh} (${regionEn}) | ${pct}${pxStr}`);
+        const snapAbs = resolveAnnotatedImageAbsPath(absPath, a.annotatedImagePath);
+        if (snapAbs && fs.existsSync(snapAbs)) {
+          lines.push(`  标注红框快照 (请用 read_file 查看精确框选位置): ${snapAbs}`);
+        }
+      } else {
+        lines.push(`  锚点原文: "${c.quote.slice(0, 200)}"`);
+      }
       lines.push(`  ${c.author}: ${c.body.slice(0, 600)}`);
       for (const r of c.replies.slice(-5)) {
         lines.push(`    ↳ ${r.author}: ${r.body.slice(0, 400)}`);
@@ -881,10 +933,10 @@ server.registerTool(
   {
     title: 'Add AI Review Comment',
     description:
-      'Add a clean sidecar review comment anchored to a quote in the Markdown file under the dedicated AI Reviewer role (without modifying the source .md file). Automatically computes prefix/suffix/heading/line context from the quote.',
+      'Add a clean sidecar review comment anchored to a text quote OR a figure region (via optional imageAnchor) in the Markdown file under the dedicated AI Reviewer role (without modifying the source .md file). Automatically computes prefix/suffix/heading/line context.',
     inputSchema: {
       filePath: z.string().describe('Absolute path to the Markdown file'),
-      quote: z.string().describe('Exact text excerpt in the Markdown file to anchor this comment on'),
+      quote: z.string().optional().describe('Exact text excerpt in the Markdown file to anchor this comment on (optional when imageAnchor is provided)'),
       body: z.string().describe('Review comment text explaining the issue, suggestion, or praise'),
       category: z
         .enum(['revision', 'question', 'citation', 'polish', 'praise'])
@@ -898,17 +950,33 @@ server.registerTool(
       suffix: z.string().optional().describe('Optional following text context (auto-detected if omitted)'),
       headingContext: z.string().optional().describe('Optional section heading (auto-detected if omitted)'),
       lineHint: z.number().optional().describe('Optional 1-based line hint to disambiguate repeated quotes'),
+      imageAnchor: z
+        .object({
+          src: z.string().describe('Image src string as referenced in Markdown (e.g. "figures/fig1.png")'),
+          kind: z.enum(['rect', 'point']).optional().describe('Annotation shape: rect (default) or point'),
+          x: z.number().min(0).max(1).describe('Normalized left/center X in 0..1'),
+          y: z.number().min(0).max(1).describe('Normalized top/center Y in 0..1'),
+          w: z.number().min(0).max(1).optional().describe('Normalized width in 0..1 (for rect)'),
+          h: z.number().min(0).max(1).optional().describe('Normalized height in 0..1 (for rect)'),
+        })
+        .optional()
+        .describe('Optional figure region anchor to attach this comment directly onto a Markdown image'),
     },
   },
-  async ({ filePath, quote, body, category = 'revision', author, prefix, suffix, headingContext, lineHint }) => {
+  async ({ filePath, quote, body, category = 'revision', author, prefix, suffix, headingContext, lineHint, imageAnchor }) => {
     const { absPath, content } = readMarkdownFile(filePath);
     const sidecar = loadOrInitSidecar(absPath, content);
-    const autoCtx = locateQuoteContextInMarkdown(content, quote, lineHint);
+    const cleanAnchor = sanitizeImageAnchor(imageAnchor);
+    const searchNeedle = (quote || '').trim() || (cleanAnchor ? cleanAnchor.src : '');
+    const autoCtx = locateQuoteContextInMarkdown(content, searchNeedle, lineHint);
     const resolvedAuthor = (author || '').trim() || resolveDefaultAiAuthor();
     const now = new Date().toISOString();
+    const fallbackQuote = cleanAnchor
+      ? `[图] ${path.basename(cleanAnchor.src)} · ${describeImageRegion(cleanAnchor, 'zh-CN')}`
+      : '';
     const comment = {
       id: makeId('cmt'),
-      quote: quote.trim(),
+      quote: (quote || '').trim() || fallbackQuote,
       prefix: typeof prefix === 'string' && prefix ? prefix : autoCtx.prefix,
       suffix: typeof suffix === 'string' && suffix ? suffix : autoCtx.suffix,
       headingContext: typeof headingContext === 'string' && headingContext ? headingContext : autoCtx.headingContext,
@@ -920,6 +988,7 @@ server.registerTool(
       createdAt: now,
       updatedAt: now,
       replies: [],
+      ...(cleanAnchor ? { imageAnchor: cleanAnchor } : {}),
     };
     sidecar.comments.push(comment);
     saveSidecar(absPath, sidecar);
@@ -927,7 +996,7 @@ server.registerTool(
       content: [
         {
           type: 'text',
-          text: `Added review comment [${comment.id}] as "${resolvedAuthor}" at ${comment.headingContext || 'body'} (line ${comment.lineHint}).`,
+          text: `Added review comment [${comment.id}] as "${resolvedAuthor}" at ${comment.headingContext || 'body'} (line ${comment.lineHint})${cleanAnchor ? ` [figure: ${cleanAnchor.src}]` : ''}.`,
         },
       ],
       structuredContent: {
@@ -937,6 +1006,7 @@ server.registerTool(
         lineHint: comment.lineHint,
         headingContext: comment.headingContext,
         totalCommentsCount: sidecar.comments.length,
+        ...(cleanAnchor ? { imageAnchor: cleanAnchor } : {}),
       },
     };
   },
@@ -1165,13 +1235,15 @@ registerInternalUiTool('review_save_document', 'Save Edited Markdown Document', 
   force: z.boolean().optional(),
   trackChanges: z.boolean().optional(),
 });
-registerInternalUiTool('review_check_mtime', 'Check File Modified Time', 'App-only: lightweight check whether Markdown or sidecar file changed on disk.', {
+registerInternalUiTool('review_check_mtime', 'Check File Modified Time', 'App-only: lightweight check whether Markdown, sidecar, or referenced local images changed on disk.', {
   filePath: z.string(),
+  workspaceRoot: z.string().optional(),
+  imageSrcs: z.array(z.string()).optional(),
 });
 registerInternalUiTool('review_list_files', 'List Workspace Markdown Files', 'App-only: lists Markdown files under a directory.', {
   rootDir: z.string(),
 });
-registerInternalUiTool('review_add_comment', 'Add Review Comment', 'App-only: adds a new sidecar review comment.', {
+registerInternalUiTool('review_add_comment', 'Add Review Comment', 'App-only: adds a new sidecar review comment (text or figure region annotation).', {
   filePath: z.string(),
   quote: z.string(),
   prefix: z.string().optional(),
@@ -1181,6 +1253,20 @@ registerInternalUiTool('review_add_comment', 'Add Review Comment', 'App-only: ad
   body: z.string(),
   category: z.enum(['revision', 'question', 'citation', 'polish', 'praise']).optional(),
   author: z.string().optional(),
+  imageAnchor: z
+    .object({
+      src: z.string(),
+      kind: z.enum(['rect', 'point']).optional(),
+      x: z.number().min(0).max(1),
+      y: z.number().min(0).max(1),
+      w: z.number().min(0).max(1).optional(),
+      h: z.number().min(0).max(1).optional(),
+      naturalWidth: z.number().optional(),
+      naturalHeight: z.number().optional(),
+      imageMtimeMs: z.number().optional(),
+    })
+    .optional(),
+  annotatedImageDataUri: z.string().optional(),
 });
 registerInternalUiTool('review_update_comment', 'Update Review Comment', 'App-only: edits comment text, status, or category.', {
   filePath: z.string(),

@@ -12,8 +12,12 @@ import {
   applySearchHighlightsInContainer,
   buildTrackChangesMarkdown,
   clearSearchHighlightsInContainer,
+  describeImageRegionUi,
+  enhanceReadModeFigures,
+  imageRefsMatch,
   renderAcademicMarkdown,
   type BibEntryUI,
+  type ImageAnchorUI,
   type ReviewCommentUI,
   type RevisionHunkUI,
 } from './markdown-renderer.js';
@@ -89,6 +93,7 @@ interface DocumentPayload {
   comments?: ReviewCommentUI[];
   bibliography?: Record<string, BibEntryUI>;
   images?: Record<string, string>;
+  imageVersions?: Record<string, string>;
   files: MarkdownFileItemUI[];
   recentFiles: string[];
   uiPrefs?: UiPrefsUI;
@@ -146,7 +151,7 @@ const isStandaloneBrowserMode = Boolean(bridgeConfig);
 const app = isStandaloneBrowserMode
   ? null
   : new App(
-      { name: 'MarkReview', version: '0.6.4' },
+      { name: 'MarkReview', version: '0.7.0' },
       { availableDisplayModes: ['inline', 'fullscreen'] },
       { autoResize: false },
     );
@@ -227,6 +232,19 @@ const state = {
     rect: DOMRect;
   } | null,
   composerCategory: 'revision' as CommentCategory,
+  imageVersions: {} as Record<string, string>,
+  figModal: {
+    open: false,
+    rawSrc: '',
+    tool: 'rect' as 'rect' | 'point',
+    draft: null as { kind: 'rect' | 'point'; x: number; y: number; w: number; h: number } | null,
+    dragging: false,
+    startX: 0,
+    startY: 0,
+    category: 'revision' as CommentCategory,
+    focusCommentId: null as string | null,
+    imageMtimeMs: 0,
+  },
   lastMtimeMs: 0,
   lastSidecarMtimeMs: 0,
   staleOnDisk: false,
@@ -247,7 +265,10 @@ let rejectConfirmTimer: number | null = null;
 let connectorRafId: number | null = null;
 let activeSavePromise: Promise<boolean> | null = null;
 let bridgeEventSource: EventSource | null = null;
-const inflightImageRequests = new Map<string, Promise<{ ok: boolean; dataUri?: string; reason?: string }>>();
+const inflightImageRequests = new Map<
+  string,
+  Promise<{ ok: boolean; dataUri?: string; reason?: string; mtimeMs?: number; sizeBytes?: number; incomplete?: boolean }>
+>();
 
 function t() {
   return getDict(state.resolvedLang);
@@ -333,9 +354,17 @@ function applyStaticI18n() {
   setTxt('fmtCiteLabel', d.toolbarCite);
   setTxt('fmtTableBtn', d.toolbarTable);
   setTxt('fmtFootnoteBtn', d.toolbarFootnote);
+  setTxt('figToolRectBtn', d.figModalRect);
+  setTxt('figToolPointBtn', d.figModalPoint);
+  setTxt('figModalRefreshLabel', d.figModalRefresh);
+  setTxt('figModalDragTip', d.figModalDragTip);
+  setTxt('figAuthorLabel', d.composerAuthorLabel);
+  setTxt('figModalSnapshotHint', d.figModalSnapshotHint);
+  setTxt('figModalCancelBtn', d.cancel);
+  setTxt('figModalSubmitBtn', d.figModalSave);
 
   document.querySelectorAll<HTMLButtonElement>('.cat-pill').forEach((p) => {
-    const cat = safeCategory(p.dataset.cat || 'revision');
+    const cat = safeCategory(p.dataset.cat || p.dataset.figCat || 'revision');
     const lbl = p.querySelector('.cat-lbl');
     if (lbl) lbl.textContent = d.catLabels[cat];
   });
@@ -348,6 +377,10 @@ function applyStaticI18n() {
   if (compInp) compInp.placeholder = d.composerPlaceholder;
   const authInp = document.getElementById('composerAuthorInput') as HTMLInputElement | null;
   if (authInp) authInp.placeholder = d.composerAuthorPlaceholder;
+  const figInp = document.getElementById('figModalInput') as HTMLTextAreaElement | null;
+  if (figInp) figInp.placeholder = d.figModalPlaceholder;
+  const figAuthInp = document.getElementById('figAuthorInput') as HTMLInputElement | null;
+  if (figAuthInp) figAuthInp.placeholder = d.composerAuthorPlaceholder;
   const tocInp = document.getElementById('tocFilterInput') as HTMLInputElement | null;
   if (tocInp) tocInp.placeholder = d.tocFilterPlaceholder;
   const findInp = document.getElementById('findInput') as HTMLInputElement | null;
@@ -419,25 +452,84 @@ function applyZoom(nextPercent: number, options?: { persist?: boolean; toast?: b
   if (options?.toast) showToast(`页面缩放：${clamped}%`, 1000);
 }
 
-async function loadPaperImageOnDemand(rawSrc: string): Promise<{ ok: boolean; dataUri?: string; reason?: string }> {
+function extractImageRefsClient(md: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string) => {
+    let s = raw.trim().replace(/^<|>$/g, '');
+    s = s.replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, '').trim();
+    if (!s || /^https?:\/\//i.test(s) || /^data:/i.test(s)) return;
+    if (!seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+  };
+  const mdRe = /!\[[^\]]*\]\(([^)\n]+)\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = mdRe.exec(md)) !== null) add(m[1]);
+  const htmlRe = /<img\b[^>]*\bsrc=["']([^"']+)["']/gi;
+  while ((m = htmlRe.exec(md)) !== null) add(m[1]);
+  return out;
+}
+
+function getLatestImageMtimeMs(rawSrc: string): number {
+  const direct = state.imageVersions[rawSrc];
+  if (direct) {
+    const n = Number(direct.split(':')[0]);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  for (const [k, v] of Object.entries(state.imageVersions)) {
+    if (imageRefsMatch(k, rawSrc)) {
+      const n = Number(v.split(':')[0]);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  return 0;
+}
+
+async function loadPaperImageOnDemand(
+  rawSrc: string,
+  options?: { force?: boolean; attempt?: number },
+): Promise<{ ok: boolean; dataUri?: string; reason?: string; mtimeMs?: number; sizeBytes?: number; incomplete?: boolean }> {
   const doc = state.doc;
   if (!doc?.filePath) return { ok: false, reason: '未打开文档' };
-  const cached = doc.images?.[rawSrc];
-  if (cached) return { ok: true, dataUri: cached };
-
   const key = `${doc.filePath}||${rawSrc}`;
-  const existing = inflightImageRequests.get(key);
-  if (existing) return existing;
+  if (options?.force) {
+    if (doc.images) delete doc.images[rawSrc];
+    inflightImageRequests.delete(key);
+  } else {
+    const cached = doc.images?.[rawSrc];
+    if (cached) return { ok: true, dataUri: cached };
+    const existing = inflightImageRequests.get(key);
+    if (existing) return existing;
+  }
 
-  const p = callTool<{ ok: boolean; dataUri?: string; reason?: string }>('review_load_image', {
+  const p = callTool<{
+    ok: boolean;
+    dataUri?: string;
+    reason?: string;
+    mtimeMs?: number;
+    sizeBytes?: number;
+    incomplete?: boolean;
+  }>('review_load_image', {
     filePath: doc.filePath,
     imageSrc: rawSrc,
     workspaceRoot: doc.workspaceRoot,
   })
-    .then((res) => {
+    .then(async (res) => {
+      if (!res.ok && res.incomplete && (options?.attempt ?? 0) < 1) {
+        await new Promise((r) => window.setTimeout(r, 350));
+        return loadPaperImageOnDemand(rawSrc, { force: true, attempt: (options?.attempt ?? 0) + 1 });
+      }
       if (res.ok && res.dataUri && state.doc?.filePath === doc.filePath) {
         if (!state.doc.images) state.doc.images = {};
         state.doc.images[rawSrc] = res.dataUri;
+        if (typeof res.mtimeMs === 'number' && res.mtimeMs > 0) {
+          state.imageVersions = {
+            ...state.imageVersions,
+            [rawSrc]: `${Math.round(res.mtimeMs)}:${res.sizeBytes || 0}`,
+          };
+        }
       }
       return res;
     })
@@ -448,6 +540,93 @@ async function loadPaperImageOnDemand(rawSrc: string): Promise<{ ok: boolean; da
 
   inflightImageRequests.set(key, p);
   return p;
+}
+
+async function refreshSingleImage(
+  rawSrc: string,
+  options?: { silent?: boolean; triggerBtn?: HTMLElement | null },
+): Promise<boolean> {
+  const doc = state.doc;
+  if (!doc?.filePath || !rawSrc) return false;
+  options?.triggerBtn?.classList.add('is-spinning');
+  try {
+    const prevFp = state.imageVersions[rawSrc] || '';
+    const res = await loadPaperImageOnDemand(rawSrc, { force: true });
+    if (!res.ok || !res.dataUri) {
+      if (!options?.silent) {
+        showToast(`刷新图片失败：${res.reason || rawSrc}`, 3400);
+      }
+      return false;
+    }
+
+    // Ensure fingerprint changes on explicit refresh even if filesystem mtime granularity stayed equal
+    const nextFp = res.mtimeMs
+      ? `${Math.round(res.mtimeMs)}:${res.sizeBytes || 0}`
+      : `r:${Date.now()}`;
+    state.imageVersions = {
+      ...state.imageVersions,
+      [rawSrc]: nextFp === prevFp ? `${nextFp}:r${Date.now()}` : nextFp,
+    };
+    if (state.doc?.images) {
+      // Also update any alias keys pointing to the same image reference
+      for (const k of Object.keys(state.doc.images)) {
+        if (k !== rawSrc && imageRefsMatch(k, rawSrc)) {
+          state.doc.images[k] = res.dataUri;
+          state.imageVersions[k] = state.imageVersions[rawSrc];
+        }
+      }
+    }
+
+    if (state.editorMode === 'review') {
+      const pb = document.getElementById('paperBody');
+      if (pb) {
+        let updatedAny = false;
+        const imgs = Array.from(pb.querySelectorAll<HTMLImageElement>('img[data-raw-src], img[data-pending-src]'));
+        for (const img of imgs) {
+          const srcAttr = img.dataset.rawSrc || img.dataset.pendingSrc || '';
+          if (srcAttr === rawSrc || imageRefsMatch(srcAttr, rawSrc)) {
+            updatedAny = true;
+            img.src = res.dataUri;
+            img.removeAttribute('data-pending-src');
+            const fig = img.closest('.mdr-figure');
+            fig?.querySelector('.mdr-figure-placeholder')?.remove();
+            fig?.classList.remove('mdr-figure-loading');
+            const onReload = () => {
+              if (!img.dataset.imgWidth && img.naturalWidth > 0) {
+                img.style.setProperty('--img-natural-w', `${Math.min(img.naturalWidth, 680)}px`);
+                img.classList.add('has-natural-w');
+              }
+              scheduleMarginSyncAndConnectors(true);
+            };
+            if (img.complete && img.naturalWidth > 0) onReload();
+            else img.addEventListener('load', onReload, { once: true });
+          }
+        }
+        if (!updatedAny) renderPureReviewPaper();
+      }
+    } else {
+      liveEditor?.updateOverlay(buildOverlayConfig());
+      window.requestAnimationFrame(() => {
+        liveEditor?.requestMeasure();
+        scheduleMarginSyncAndConnectors(true);
+      });
+    }
+
+    if (state.figModal.open && imageRefsMatch(state.figModal.rawSrc, rawSrc)) {
+      const modalImg = document.getElementById('figModalImg') as HTMLImageElement | null;
+      if (modalImg) modalImg.src = res.dataUri;
+      state.figModal.imageMtimeMs = res.mtimeMs || Date.now();
+    }
+
+    renderReviewSidebar();
+    if (!options?.silent) {
+      const fname = rawSrc.split(/[\\/]/).pop() || rawSrc;
+      showToast(t().figRefreshedToast(fname), 1800);
+    }
+    return true;
+  } finally {
+    options?.triggerBtn?.classList.remove('is-spinning');
+  }
 }
 
 function hydratePendingImages(container: HTMLElement) {
@@ -472,12 +651,16 @@ function hydratePendingImages(container: HTMLElement) {
           } else if (/^\d+(?:\.\d+)?%$/.test(widthHint)) {
             img.style.width = widthHint;
           }
+          const onSizedLoad = () => scheduleMarginSyncAndConnectors(true);
+          if (img.complete) onSizedLoad();
+          else img.addEventListener('load', onSizedLoad, { once: true });
         } else {
           const onImgLoad = () => {
             if (img.naturalWidth > 0) {
               img.style.setProperty('--img-natural-w', `${Math.min(img.naturalWidth, 680)}px`);
               img.classList.add('has-natural-w');
             }
+            scheduleMarginSyncAndConnectors(true);
           };
           if (img.complete && img.naturalWidth > 0) onImgLoad();
           else img.addEventListener('load', onImgLoad, { once: true });
@@ -486,7 +669,7 @@ function hydratePendingImages(container: HTMLElement) {
         fig?.classList.remove('mdr-figure-loading');
       } else if (placeholder) {
         placeholder.classList.add('mdr-figure-error');
-        placeholder.textContent = `🖼 ${res.reason || `图片未找到：${rawSrc}`}`;
+        placeholder.innerHTML = `${escapeHtml(`🖼 ${res.reason || `图片未找到：${rawSrc}`}`)} <button type="button" class="mdr-fig-retry-btn" data-fig-refresh="${escapeHtml(rawSrc)}">↻</button>`;
       }
     });
   }
@@ -777,6 +960,19 @@ function restoreViewportSourceAnchor(anchor: ViewportSourceAnchor, targetViewMod
   });
 }
 
+function focusCommentById(commentId: string) {
+  state.activeCommentId = commentId;
+  state.activeRevId = null;
+  if (!state.reviewOpen) {
+    state.reviewOpen = true;
+  }
+  if (state.rightTab === 'revisions') state.rightTab = 'comments';
+  renderHeaderState();
+  renderReviewSidebar();
+  scrollCardIntoView(commentId);
+  liveEditor?.updateOverlay(buildOverlayConfig());
+}
+
 function buildOverlayConfig(): LiveOverlayConfig {
   const doc = state.doc;
   const isOriginal = state.viewMode === 'original';
@@ -799,7 +995,20 @@ function buildOverlayConfig(): LiveOverlayConfig {
     activeRevId: state.activeRevId,
     bibliography: doc?.bibliography || {},
     images: doc?.images || {},
+    imageVersions: state.imageVersions,
     loadImage: loadPaperImageOnDemand,
+    onRefreshImage: (rawSrc) => {
+      refreshSingleImage(rawSrc);
+    },
+    onAnnotateImage: (rawSrc) => {
+      openFigureAnnotator(rawSrc);
+    },
+    onFigureCommentClick: (commentId) => {
+      focusCommentById(commentId);
+    },
+    onMediaLayoutChange: () => {
+      scheduleMarginSyncAndConnectors(true);
+    },
     readOnly: isOriginal,
   };
 }
@@ -903,17 +1112,7 @@ function ensureLiveEditorMounted() {
       renderStatusBar();
     },
     onCommentClick: (commentId) => {
-      state.activeCommentId = commentId;
-      state.activeRevId = null;
-      // Open review drawer cleanly if collapsed so clicking a highlight ALWAYS reveals the comment!
-      if (!state.reviewOpen) {
-        state.reviewOpen = true;
-      }
-      if (state.rightTab === 'revisions') state.rightTab = 'comments';
-      renderHeaderState();
-      renderReviewSidebar();
-      scrollCardIntoView(commentId);
-      liveEditor?.updateOverlay(buildOverlayConfig());
+      focusCommentById(commentId);
     },
     onRevisionClick: (revId, rect) => {
       state.activeRevId = revId;
@@ -940,16 +1139,33 @@ function scheduleSidebarSync() {
   }, 160);
 }
 
-function applyFullDocumentPayload(payload: DocumentPayload, isFileSwitch: boolean) {
-  // Preserve cached workspace file list and lazily-loaded images when lightweight mutations omit them!
-  if (!isFileSwitch && state.doc) {
+function applyFullDocumentPayload(
+  payload: DocumentPayload,
+  isFileSwitch: boolean,
+  options?: { clearImageCache?: boolean },
+) {
+  // Preserve cached workspace file list and still-fresh lazily-loaded images when lightweight mutations omit them!
+  const incomingVersions = payload.imageVersions || {};
+  if (!isFileSwitch && !options?.clearImageCache && state.doc) {
     if (!payload.files && state.doc.files) {
       payload.files = state.doc.files;
     }
     if (state.doc.images) {
-      payload.images = { ...state.doc.images, ...(payload.images || {}) };
+      const kept: Record<string, string> = {};
+      for (const [src, uri] of Object.entries(state.doc.images)) {
+        const oldFp = state.imageVersions[src];
+        const newFp = incomingVersions[src];
+        // Evict cached data URI if disk fingerprint changed!
+        if (newFp && oldFp && newFp !== oldFp) continue;
+        kept[src] = uri;
+      }
+      payload.images = { ...kept, ...(payload.images || {}) };
     }
   }
+  state.imageVersions =
+    isFileSwitch || options?.clearImageCache
+      ? { ...incomingVersions }
+      : { ...state.imageVersions, ...incomingVersions };
   if (!payload.files) payload.files = [];
   state.doc = payload;
   state.loadedFilePath = payload.filePath;
@@ -1007,7 +1223,7 @@ function applyFullDocumentPayload(payload: DocumentPayload, isFileSwitch: boolea
 async function loadDocument(
   filePath?: string,
   workspaceRoot?: string,
-  options?: { preserveScroll?: boolean; skipIfDirty?: boolean },
+  options?: { preserveScroll?: boolean; skipIfDirty?: boolean; clearImageCache?: boolean },
 ) {
   const seq = ++state.loadSeq;
   const prevPath = state.loadedFilePath;
@@ -1034,7 +1250,7 @@ async function loadDocument(
       payload.filePath &&
         (!prevPath || payload.filePath.toLowerCase() !== prevPath.toLowerCase()),
     );
-    applyFullDocumentPayload(payload, isFileSwitch);
+    applyFullDocumentPayload(payload, isFileSwitch, { clearImageCache: options?.clearImageCache });
     closePopovers();
     renderAll({ resetHistory: isFileSwitch, preserveSelection: !isFileSwitch });
 
@@ -1508,6 +1724,12 @@ function renderPureReviewPaper() {
 
   const paperBody = $('paperBody');
   annotateRevisionBlocks(paperBody);
+  const d = t();
+  enhanceReadModeFigures(paperBody, {
+    refreshTitle: d.figRefreshTitle,
+    annotateLabel: d.figAnnotateLabel,
+    annotateTitle: d.figAnnotateTitle,
+  });
   hydratePendingImages(paperBody);
   const hlRes = applyCommentHighlights(
     paperBody,
@@ -1863,6 +2085,9 @@ function getCardTargetDocY(cardEl: HTMLElement): number | null {
     if (anchorEl) {
       const r = getLastElementClientRect(anchorEl);
       if (r.width > 0 || r.height > 0) {
+        if (anchorEl.classList.contains('mdr-fig-box') || anchorEl.classList.contains('mdr-fig-point')) {
+          return r.top + r.height / 2 - scRect.top + scroller.scrollTop;
+        }
         const drop = anchorEl.classList.contains('mdr-del-pin') ? 5.5 : 3;
         return r.bottom + drop - scRect.top + scroller.scrollTop;
       }
@@ -1944,6 +2169,15 @@ function getAnchorViewportPointForCard(
       const el = els[els.length - 1];
       const r = getLastElementClientRect(el);
       if (r.width > 0 || r.height > 0) {
+        if (el.classList.contains('mdr-fig-box') || el.classList.contains('mdr-fig-point')) {
+          const midY = r.top + r.height / 2;
+          return {
+            x: r.right,
+            y: midY,
+            stemTopY: midY,
+            isDeletedPin: false,
+          };
+        }
         const isDel = el.classList.contains('mdr-del-pin');
         return {
           x: isDel ? r.left + r.width / 2 : r.right,
@@ -2268,6 +2502,23 @@ function renderReviewSidebar(options?: { force?: boolean }) {
           ? `<span class="badge red" title="${escapeHtml(d.badgeOrphanTitle)}">${escapeHtml(d.badgeOrphan)}</span>`
           : '';
 
+      let quoteOrFigHtml = `<div class="card-quote">“${escapeHtml(c.quote)}”</div>`;
+      if (c.imageAnchor?.src) {
+        const fname = c.imageAnchor.src.split(/[\\/]/).pop() || c.imageAnchor.src;
+        const region = describeImageRegionUi(c.imageAnchor, state.resolvedLang);
+        const curImgMtime = getLatestImageMtimeMs(c.imageAnchor.src);
+        const isStaleFig = Boolean(
+          curImgMtime && c.imageAnchor.imageMtimeMs && curImgMtime > c.imageAnchor.imageMtimeMs + 500,
+        );
+        quoteOrFigHtml = `
+          <div class="card-fig-meta" data-stop-card>
+            <span class="card-fig-label" title="${escapeHtml(c.imageAnchor.src)}">🖼 ${escapeHtml(fname)} · ${escapeHtml(region)}</span>
+            ${isStaleFig ? `<span class="badge blue">${escapeHtml(d.figBadgeUpdated)}</span>` : ''}
+            <button type="button" class="card-fig-inspect-btn" data-inspect-figure="${escapeHtml(c.id)}">${escapeHtml(d.figBadgeZoom)}</button>
+          </div>
+        `;
+      }
+
       entries.push({
         sortPos,
         group: 0,
@@ -2283,7 +2534,7 @@ function renderReviewSidebar(options?: { force?: boolean }) {
             ${pinBadgeHtml}
             <span class="card-time">${formatTime(c.createdAt)}</span>
           </div>
-          <div class="card-quote">“${escapeHtml(c.quote)}”</div>
+          ${quoteOrFigHtml}
           ${editBoxHtml}
           ${repliesHtml}
           ${replyBoxHtml}
@@ -2536,6 +2787,376 @@ async function submitNewComment() {
   }
 }
 
+// ==================== Zoomed Figure Region Annotation Lightbox & Canvas Snapshot ====================
+function getFigModalCurrentColorKey(): ReviewerColorKey {
+  const inp = document.getElementById('figAuthorInput') as HTMLInputElement | null;
+  const name = normalizeAuthorName(inp?.value || getCurrentAuthorName());
+  const map = buildAuthorColorMap(
+    [...(state.doc?.comments || []).map((c) => c.author), name],
+    state.reviewerColors,
+    state.aiReviewerColor,
+  );
+  return resolveCommentColorKey(
+    { author: name, category: state.figModal.category },
+    state.commentColorMode,
+    map,
+    state.reviewerColors,
+    state.aiReviewerColor,
+  );
+}
+
+function syncFigModalAuthorDot() {
+  const dot = document.getElementById('figColorDotBtn');
+  if (!dot) return;
+  const inp = document.getElementById('figAuthorInput') as HTMLInputElement | null;
+  const name = normalizeAuthorName(inp?.value || getCurrentAuthorName());
+  const map = buildAuthorColorMap(
+    [...(state.doc?.comments || []).map((c) => c.author), name],
+    state.reviewerColors,
+    state.aiReviewerColor,
+  );
+  const key = resolveCommentColorKey({ author: name }, 'author', map, state.reviewerColors, state.aiReviewerColor);
+  dot.className = `reviewer-dot-btn rc-${key}`;
+  dot.title = t().reviewerChipColorTip;
+  updateFigDraftUi();
+}
+
+function renderFigModalExistingOverlays() {
+  const host = $('figAnnotExisting');
+  host.innerHTML = '';
+  const rawSrc = state.figModal.rawSrc;
+  const comments = (state.doc?.comments || []).filter(
+    (c) =>
+      c.imageAnchor?.src &&
+      imageRefsMatch(c.imageAnchor.src, rawSrc) &&
+      (state.showResolved || c.status === 'open' || c.id === state.figModal.focusCommentId),
+  );
+  comments.forEach((c, idx) => {
+    const a = c.imageAnchor!;
+    const colorKey = getCommentColorKey(c);
+    const isFocus = c.id === state.figModal.focusCommentId || c.id === state.activeCommentId;
+    const el = document.createElement('div');
+    if (a.kind === 'point' || (a.w <= 0.001 && a.h <= 0.001)) {
+      el.className = `mdr-fig-point mdr-fig-rc-${colorKey}${isFocus ? ' is-active' : ''}${c.status === 'resolved' ? ' is-resolved' : ''}`;
+      el.style.left = `${(a.x * 100).toFixed(2)}%`;
+      el.style.top = `${(a.y * 100).toFixed(2)}%`;
+    } else {
+      el.className = `mdr-fig-box mdr-fig-rc-${colorKey}${isFocus ? ' is-active' : ''}${c.status === 'resolved' ? ' is-resolved' : ''}`;
+      el.style.left = `${(a.x * 100).toFixed(2)}%`;
+      el.style.top = `${(a.y * 100).toFixed(2)}%`;
+      el.style.width = `${(a.w * 100).toFixed(2)}%`;
+      el.style.height = `${(a.h * 100).toFixed(2)}%`;
+    }
+    el.dataset.figExistingId = c.id;
+    el.title = `${c.author}: ${c.body}`;
+    el.innerHTML = `<span class="mdr-fig-badge">${idx + 1}</span>`;
+    host.appendChild(el);
+  });
+}
+
+function updateFigDraftUi() {
+  const draftEl = $('figAnnotDraft');
+  const pill = $('figModalRegionPill');
+  const d = t();
+  const draft = state.figModal.draft;
+  if (!draft) {
+    draftEl.style.display = 'none';
+    pill.textContent = state.figModal.tool === 'point' ? d.figModalPoint : d.figModalRect;
+    return;
+  }
+  const colorKey = getFigModalCurrentColorKey();
+  const entry = getPaletteEntry(colorKey);
+  const stroke = isDarkThemeActive() ? entry.strokeDark : entry.stroke;
+  draftEl.style.display = 'block';
+  draftEl.style.setProperty('--fig-draft-color', stroke);
+  if (draft.kind === 'point') {
+    draftEl.className = 'fig-annot-draft is-point';
+    draftEl.style.left = `${(draft.x * 100).toFixed(2)}%`;
+    draftEl.style.top = `${(draft.y * 100).toFixed(2)}%`;
+    draftEl.style.width = '';
+    draftEl.style.height = '';
+    const region = describeImageRegionUi({ src: state.figModal.rawSrc, ...draft }, state.resolvedLang);
+    pill.textContent = `${region} (${Math.round(draft.x * 100)}%, ${Math.round(draft.y * 100)}%)`;
+  } else {
+    draftEl.className = 'fig-annot-draft is-rect';
+    draftEl.style.left = `${(draft.x * 100).toFixed(2)}%`;
+    draftEl.style.top = `${(draft.y * 100).toFixed(2)}%`;
+    draftEl.style.width = `${(draft.w * 100).toFixed(2)}%`;
+    draftEl.style.height = `${(draft.h * 100).toFixed(2)}%`;
+    const region = describeImageRegionUi({ src: state.figModal.rawSrc, ...draft }, state.resolvedLang);
+    pill.textContent = `${region} · ${Math.round(draft.w * 100)}%×${Math.round(draft.h * 100)}%`;
+  }
+}
+
+async function openFigureAnnotator(rawSrc: string, focusCommentId?: string | null) {
+  if (!state.doc?.filePath || !rawSrc) return;
+  closePopovers();
+  closeDropdowns();
+
+  state.figModal.open = true;
+  state.figModal.rawSrc = rawSrc;
+  state.figModal.tool = 'rect';
+  state.figModal.draft = null;
+  state.figModal.dragging = false;
+  state.figModal.focusCommentId = focusCommentId || null;
+  state.figModal.imageMtimeMs = getLatestImageMtimeMs(rawSrc);
+
+  const fname = rawSrc.split(/[\\/]/).pop() || rawSrc;
+  $('figModalFileName').textContent = fname;
+  $('figModalFileName').title = rawSrc;
+
+  document.querySelectorAll<HTMLButtonElement>('[data-fig-tool]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.figTool === state.figModal.tool);
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-fig-cat]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.figCat === state.figModal.category);
+  });
+
+  const authInp = $('figAuthorInput') as HTMLInputElement;
+  authInp.value = getCurrentAuthorName();
+  const knownAuthors = new Set<string>([
+    getCurrentAuthorName(),
+    t().authorSelf,
+    state.resolvedLang === 'zh-CN' ? '导师' : 'Advisor',
+    state.resolvedLang === 'zh-CN' ? '审稿人 1' : 'Reviewer 1',
+    state.resolvedLang === 'zh-CN' ? '审稿人 2' : 'Reviewer 2',
+  ]);
+  for (const c of state.doc?.comments || []) {
+    if (c.author?.trim()) knownAuthors.add(c.author.trim());
+  }
+  $('reviewerAuthorList').innerHTML = Array.from(knownAuthors)
+    .map((a) => `<option value="${escapeHtml(a)}"></option>`)
+    .join('');
+
+  ($('figModalInput') as HTMLTextAreaElement).value = '';
+  syncFigModalAuthorDot();
+  renderFigModalExistingOverlays();
+  updateFigDraftUi();
+
+  const imgEl = $('figModalImg') as HTMLImageElement;
+  let dataUri = state.doc.images?.[rawSrc];
+  if (!dataUri && state.doc.images) {
+    for (const [k, v] of Object.entries(state.doc.images)) {
+      if (imageRefsMatch(k, rawSrc)) {
+        dataUri = v;
+        break;
+      }
+    }
+  }
+  if (dataUri) {
+    imgEl.src = dataUri;
+  } else {
+    imgEl.removeAttribute('src');
+    const loaded = await loadPaperImageOnDemand(rawSrc);
+    if (!state.figModal.open || state.figModal.rawSrc !== rawSrc) return;
+    if (loaded.ok && loaded.dataUri) {
+      imgEl.src = loaded.dataUri;
+      if (loaded.mtimeMs) state.figModal.imageMtimeMs = loaded.mtimeMs;
+    } else {
+      showToast(`无法加载图片：${loaded.reason || rawSrc}`, 3400);
+      closeFigureAnnotator();
+      return;
+    }
+  }
+
+  $('figureAnnotateModal').classList.add('open');
+}
+
+function closeFigureAnnotator() {
+  state.figModal.open = false;
+  state.figModal.dragging = false;
+  state.figModal.draft = null;
+  state.figModal.focusCommentId = null;
+  $('figureAnnotateModal').classList.remove('open');
+}
+
+function findFigureHeadingAndLine(rawSrc: string): { headingContext: string; lineHint: number } {
+  const lines = getEffectiveContent().split('\n');
+  let headingContext = '';
+  for (let i = 0; i < lines.length; i++) {
+    const hm = lines[i].match(/^#{1,6}\s+(.+)$/);
+    if (hm) headingContext = hm[1].trim();
+    const imgM = lines[i].match(/!\[[^\]]*\]\(([^)\n]+)\)/) || lines[i].match(/<img\b[^>]*\bsrc=["']([^"']+)["']/i);
+    if (imgM) {
+      const cleaned = imgM[1].trim().replace(/^<|>$/g, '').replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, '').trim();
+      if (imageRefsMatch(cleaned, rawSrc)) {
+        return { headingContext, lineHint: i + 1 };
+      }
+    }
+  }
+  return { headingContext, lineHint: 0 };
+}
+
+function renderAnnotatedSnapshotDataUri(
+  imgEl: HTMLImageElement,
+  anchor: ImageAnchorUI,
+  strokeHex: string,
+  badgeNum: number,
+): string | undefined {
+  try {
+    const nw = imgEl.naturalWidth || imgEl.width;
+    const nh = imgEl.naturalHeight || imgEl.height;
+    if (nw <= 0 || nh <= 0) return undefined;
+    const maxDim = 1600;
+    const scale = Math.min(1, maxDim / Math.max(nw, nh));
+    const cw = Math.max(1, Math.round(nw * scale));
+    const ch = Math.max(1, Math.round(nh * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = cw;
+    canvas.height = ch;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return undefined;
+
+    ctx.drawImage(imgEl, 0, 0, cw, ch);
+
+    const lineW = Math.max(3, Math.round(Math.min(cw, ch) * 0.006));
+    const fontSize = Math.max(14, Math.round(Math.min(cw, ch) * 0.028));
+
+    if (anchor.kind === 'point' || (anchor.w <= 0.001 && anchor.h <= 0.001)) {
+      const px = anchor.x * cw;
+      const py = anchor.y * ch;
+      const rad = Math.max(13, Math.round(fontSize * 0.8));
+      // Outer crisp white halo + reviewer-colored circle
+      ctx.beginPath();
+      ctx.arc(px, py, rad + 2.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(px, py, rad, 0, Math.PI * 2);
+      ctx.fillStyle = strokeHex;
+      ctx.fill();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(badgeNum), px, py + 1);
+    } else {
+      const bx = anchor.x * cw;
+      const by = anchor.y * ch;
+      const bw = Math.max(8, anchor.w * cw);
+      const bh = Math.max(8, anchor.h * ch);
+
+      // Subtle translucent tint inside box
+      ctx.save();
+      ctx.globalAlpha = 0.14;
+      ctx.fillStyle = strokeHex;
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.restore();
+
+      // White outer halo so box pops on both dark and light chart areas
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = lineW + 3;
+      ctx.strokeRect(bx, by, bw, bh);
+
+      // Crisp reviewer-colored border
+      ctx.strokeStyle = strokeHex;
+      ctx.lineWidth = lineW;
+      ctx.strokeRect(bx, by, bw, bh);
+
+      // Numbered badge pill anchored to top-left corner of box
+      const badgePadX = Math.max(8, Math.round(fontSize * 0.5));
+      const badgeH = Math.max(22, Math.round(fontSize * 1.45));
+      const label = `#${badgeNum}`;
+      ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+      const textW = ctx.measureText(label).width;
+      const badgeW = Math.max(badgeH, Math.round(textW + badgePadX * 2));
+      const pillX = Math.max(2, Math.min(cw - badgeW - 2, bx));
+      const pillY = by >= badgeH + 4 ? by - badgeH - 2 : by + 2;
+
+      ctx.fillStyle = strokeHex;
+      ctx.fillRect(pillX, pillY, badgeW, badgeH);
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, pillX + badgeW / 2, pillY + badgeH / 2 + 1);
+    }
+
+    return canvas.toDataURL('image/png');
+  } catch {
+    return undefined;
+  }
+}
+
+async function submitFigureAnnotation() {
+  const doc = state.doc;
+  const draft = state.figModal.draft;
+  const input = $('figModalInput') as HTMLTextAreaElement;
+  const body = input.value.trim();
+  if (!doc?.filePath || !state.figModal.rawSrc) return;
+  if (!draft) {
+    showToast(t().figModalNeedRegion, 2400);
+    return;
+  }
+  if (!body) {
+    input.focus();
+    return;
+  }
+
+  const authInp = $('figAuthorInput') as HTMLInputElement;
+  const chosenAuthor = authInp.value.trim() || getCurrentAuthorName();
+  if (chosenAuthor !== state.currentAuthor) {
+    state.currentAuthor = chosenAuthor;
+    scheduleSaveUiPrefs();
+  }
+
+  const imgEl = $('figModalImg') as HTMLImageElement;
+  const imageAnchor: ImageAnchorUI = {
+    src: state.figModal.rawSrc,
+    kind: draft.kind,
+    x: Number(draft.x.toFixed(4)),
+    y: Number(draft.y.toFixed(4)),
+    w: Number(draft.w.toFixed(4)),
+    h: Number(draft.h.toFixed(4)),
+    ...(imgEl.naturalWidth > 0 ? { naturalWidth: imgEl.naturalWidth } : {}),
+    ...(imgEl.naturalHeight > 0 ? { naturalHeight: imgEl.naturalHeight } : {}),
+    ...(state.figModal.imageMtimeMs > 0 ? { imageMtimeMs: state.figModal.imageMtimeMs } : {}),
+  };
+
+  const colorKey = getFigModalCurrentColorKey();
+  const entry = getPaletteEntry(colorKey);
+  const existingCount = (doc.comments || []).filter(
+    (c) => c.status === 'open' && c.imageAnchor?.src && imageRefsMatch(c.imageAnchor.src, state.figModal.rawSrc),
+  ).length;
+  const annotatedImageDataUri = renderAnnotatedSnapshotDataUri(imgEl, imageAnchor, entry.stroke, existingCount + 1);
+
+  const fname = state.figModal.rawSrc.split(/[\\/]/).pop() || state.figModal.rawSrc;
+  const regionLabel = describeImageRegionUi(imageAnchor, state.resolvedLang);
+  const quote = state.resolvedLang === 'en' ? `[Fig] ${fname} · ${regionLabel}` : `[图] ${fname} · ${regionLabel}`;
+  const loc = findFigureHeadingAndLine(state.figModal.rawSrc);
+
+  try {
+    const res = await callTool<{ comment: ReviewCommentUI; comments: ReviewCommentUI[]; sidecarMtimeMs?: number }>(
+      'review_add_comment',
+      {
+        filePath: doc.filePath,
+        quote,
+        prefix: '',
+        suffix: '',
+        headingContext: loc.headingContext,
+        lineHint: loc.lineHint,
+        body,
+        category: state.figModal.category,
+        author: chosenAuthor,
+        imageAnchor,
+        ...(annotatedImageDataUri ? { annotatedImageDataUri } : {}),
+      },
+    );
+    doc.comments = res.comments;
+    if (res.sidecarMtimeMs) state.lastSidecarMtimeMs = res.sidecarMtimeMs;
+    state.activeCommentId = res.comment.id;
+    state.reviewOpen = true;
+    if (state.rightTab === 'revisions') state.rightTab = 'comments';
+    closeFigureAnnotator();
+    renderAll({ preserveSelection: true });
+    scrollCardIntoView(res.comment.id);
+    showToast(state.resolvedLang === 'en' ? 'Figure annotation saved' : '已保存图片框选批注');
+  } catch (err) {
+    showToast(`保存图片批注失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+  }
+}
+
 function scrollCardIntoView(commentId: string) {
   layoutMarginSyncCards();
   const listEl = $('reviewList');
@@ -2594,7 +3215,30 @@ function buildAiFeedbackPrompt(): { text: string; count: number } | null {
     targetComments.forEach((c, idx) => {
       const cat = getCategoryMeta(safeCategory(c.category)).label;
       lines.push(`${idx + 1}. [${cat}] (ID: \`${c.id}\`, Section: ${c.headingContext || 'Body'}${c.lineHint ? `, ~line ${c.lineHint}` : ''})`);
-      lines.push(`   - Anchor quote: "${c.quote}"`);
+      if (c.imageAnchor?.src) {
+        const a = c.imageAnchor;
+        const region = describeImageRegionUi(a, 'en');
+        const pct =
+          a.kind === 'point' || (a.w <= 0.001 && a.h <= 0.001)
+            ? `point=(${(a.x * 100).toFixed(1)}%, ${(a.y * 100).toFixed(1)}%)`
+            : `bbox=[x=${(a.x * 100).toFixed(1)}%, y=${(a.y * 100).toFixed(1)}%, w=${(a.w * 100).toFixed(1)}%, h=${(a.h * 100).toFixed(1)}%]`;
+        const pxInfo =
+          a.naturalWidth && a.naturalHeight
+            ? ` (${Math.round(a.x * a.naturalWidth)}, ${Math.round(a.y * a.naturalHeight)}${
+                a.kind === 'rect' ? `, ${Math.round(a.w * a.naturalWidth)}×${Math.round(a.h * a.naturalHeight)}px` : 'px'
+              } on ${a.naturalWidth}×${a.naturalHeight})`
+            : '';
+        lines.push(`   - Figure Anchor: \`${a.src}\` — ${region}, ${pct}${pxInfo}`);
+        if (a.annotatedImagePath) {
+          const sep = doc.filePath!.includes('\\') ? '\\' : '/';
+          const lastSlash = Math.max(doc.filePath!.lastIndexOf('/'), doc.filePath!.lastIndexOf('\\'));
+          const paperDir = lastSlash >= 0 ? doc.filePath!.slice(0, lastSlash) : '.';
+          const snapAbs = `${paperDir}${sep}.md-review${sep}${a.annotatedImagePath.replace(/[\\/]/g, sep)}`;
+          lines.push(`   - Annotated Visual Snapshot (inspect with read_file): \`${snapAbs}\``);
+        }
+      } else {
+        lines.push(`   - Anchor quote: "${c.quote}"`);
+      }
       lines.push(`   - Comment: ${c.body}`);
       for (const r of c.replies) {
         lines.push(`   - Prior reply (${r.author}): ${r.body}`);
@@ -2617,7 +3261,30 @@ function buildAiFeedbackPrompt(): { text: string; count: number } | null {
   targetComments.forEach((c, idx) => {
     const cat = getCategoryMeta(safeCategory(c.category)).label;
     lines.push(`${idx + 1}. [${cat}] (ID: \`${c.id}\`, 章节: ${c.headingContext || '正文'}${c.lineHint ? `, 约第 ${c.lineHint} 行` : ''})`);
-    lines.push(`   - 原文锚点：“${c.quote}”`);
+    if (c.imageAnchor?.src) {
+      const a = c.imageAnchor;
+      const region = describeImageRegionUi(a, 'zh-CN');
+      const pct =
+        a.kind === 'point' || (a.w <= 0.001 && a.h <= 0.001)
+          ? `落点=(${(a.x * 100).toFixed(1)}%, ${(a.y * 100).toFixed(1)}%)`
+          : `框选=[x=${(a.x * 100).toFixed(1)}%, y=${(a.y * 100).toFixed(1)}%, w=${(a.w * 100).toFixed(1)}%, h=${(a.h * 100).toFixed(1)}%]`;
+      const pxInfo =
+        a.naturalWidth && a.naturalHeight
+          ? `（像素 ${Math.round(a.x * a.naturalWidth)}, ${Math.round(a.y * a.naturalHeight)}${
+              a.kind === 'rect' ? `, ${Math.round(a.w * a.naturalWidth)}×${Math.round(a.h * a.naturalHeight)}px` : 'px'
+            } / 原图 ${a.naturalWidth}×${a.naturalHeight}）`
+          : '';
+      lines.push(`   - 图片框选锚点：\`${a.src}\` — ${region}，${pct}${pxInfo}`);
+      if (a.annotatedImagePath) {
+        const sep = doc.filePath!.includes('\\') ? '\\' : '/';
+        const lastSlash = Math.max(doc.filePath!.lastIndexOf('/'), doc.filePath!.lastIndexOf('\\'));
+        const paperDir = lastSlash >= 0 ? doc.filePath!.slice(0, lastSlash) : '.';
+        const snapAbs = `${paperDir}${sep}.md-review${sep}${a.annotatedImagePath.replace(/[\\/]/g, sep)}`;
+        lines.push(`   - 带框标注视觉快照（请先用 read_file 查看红框区域）：\`${snapAbs}\``);
+      }
+    } else {
+      lines.push(`   - 原文锚点：“${c.quote}”`);
+    }
     lines.push(`   - 批注意见：${c.body}`);
     for (const r of c.replies) {
       lines.push(`   - 已有回复 (${r.author})：${r.body}`);
@@ -2781,11 +3448,47 @@ async function checkExternalUpdates() {
   const doc = state.doc;
   if (!doc?.filePath || state.loading || state.saving) return;
   try {
-    const res = await callTool<{ mtimeMs: number; sidecarMtimeMs: number }>('review_check_mtime', {
+    const imageSrcs = extractImageRefsClient(getEffectiveContent());
+    const res = await callTool<{
+      mtimeMs: number;
+      sidecarMtimeMs: number;
+      imageFingerprints?: Record<string, string>;
+    }>('review_check_mtime', {
       filePath: doc.filePath,
+      workspaceRoot: doc.workspaceRoot,
+      ...(imageSrcs.length > 0 ? { imageSrcs } : {}),
     });
+
+    // Independent figure change detection — runs silently EVEN when Markdown draft is dirty!
+    const changedImages: string[] = [];
+    if (res.imageFingerprints) {
+      for (const [src, fp] of Object.entries(res.imageFingerprints)) {
+        if (!fp) continue;
+        const prevFp = state.imageVersions[src];
+        if (!prevFp) {
+          state.imageVersions[src] = fp;
+        } else {
+          // Strip optional manual-refresh suffix `:r<ts>` when comparing mtime:size
+          const basePrev = prevFp.split(':r')[0];
+          if (basePrev !== fp) {
+            changedImages.push(src);
+          }
+        }
+      }
+    }
+
     const mdChanged = Boolean(res.mtimeMs && Math.abs(res.mtimeMs - state.lastMtimeMs) > 50);
     const scChanged = Boolean(res.sidecarMtimeMs && Math.abs(res.sidecarMtimeMs - state.lastSidecarMtimeMs) > 50);
+
+    if (changedImages.length > 0) {
+      for (const src of changedImages) {
+        await refreshSingleImage(src, { silent: true });
+      }
+      if (!mdChanged && !scChanged) {
+        showToast(t().figAutoRefreshedToast(changedImages.length), 2400);
+      }
+    }
+
     if (!mdChanged && !scChanged) return;
 
     if (state.dirty) {
@@ -2935,6 +3638,7 @@ function wireEvents() {
       !target.closest('#reviewerColorPopover') &&
       !target.closest('[data-pick-author-color]') &&
       !target.closest('#composerColorDotBtn') &&
+      !target.closest('#figColorDotBtn') &&
       !target.closest('#aiRoleColorBtn')
     ) {
       closeReviewerColorPicker();
@@ -3078,6 +3782,10 @@ function wireEvents() {
     }
     closeReviewerColorPicker();
     syncComposerAuthorDot();
+    if (state.figModal.open) {
+      syncFigModalAuthorDot();
+      renderFigModalExistingOverlays();
+    }
     renderHeaderState();
     syncCenterView({ preserveSelection: true });
     renderReviewSidebar({ force: true });
@@ -3320,6 +4028,9 @@ function wireEvents() {
     } else if (e.altKey && !mod && e.key.toLowerCase() === 'l') {
       e.preventDefault();
       $('toggleLineNumbersBtn').click();
+    } else if (e.key === 'Escape' && state.figModal.open) {
+      e.preventDefault();
+      closeFigureAnnotator();
     } else if (e.key === 'Escape' && state.findOpen) {
       closeFindBar();
     }
@@ -3423,8 +4134,11 @@ function wireEvents() {
 
   $('refreshBtn').addEventListener('click', () => {
     closeDropdowns();
-    if (state.doc?.filePath) loadDocument(state.doc.filePath, state.doc.workspaceRoot, { preserveScroll: true });
-    else loadDocument();
+    if (state.doc?.filePath) {
+      loadDocument(state.doc.filePath, state.doc.workspaceRoot, { preserveScroll: true, clearImageCache: true });
+    } else {
+      loadDocument();
+    }
   });
 
   $('openSourceBtn').addEventListener('click', async () => {
@@ -3625,6 +4339,59 @@ function wireEvents() {
 
   $('paperScroll').addEventListener('click', (e) => {
     const target = e.target as HTMLElement;
+
+    const figRefBtn = target.closest<HTMLElement>('[data-fig-refresh]');
+    if (figRefBtn && figRefBtn.dataset.figRefresh) {
+      e.preventDefault();
+      e.stopPropagation();
+      refreshSingleImage(figRefBtn.dataset.figRefresh, { triggerBtn: figRefBtn });
+      return;
+    }
+
+    const figAnnBtn = target.closest<HTMLElement>('[data-fig-annotate]');
+    if (figAnnBtn && figAnnBtn.dataset.figAnnotate) {
+      e.preventDefault();
+      e.stopPropagation();
+      openFigureAnnotator(figAnnBtn.dataset.figAnnotate);
+      return;
+    }
+
+    const figBox = target.closest<HTMLElement>('.mdr-fig-box, .mdr-fig-point');
+    if (figBox && figBox.dataset.commentId) {
+      e.stopPropagation();
+      const cid = figBox.dataset.commentId;
+      if ((e.ctrlKey || e.metaKey) && figBox.dataset.figSrc) {
+        e.preventDefault();
+        openFigureAnnotator(figBox.dataset.figSrc, cid);
+        return;
+      }
+      state.activeCommentId = cid;
+      state.activeRevId = null;
+      if (!state.reviewOpen) state.reviewOpen = true;
+      if (state.rightTab === 'revisions') state.rightTab = 'comments';
+      renderHeaderState();
+      renderReviewSidebar();
+      scrollCardIntoView(cid);
+      document
+        .querySelectorAll('#paperBody mark.mdr-hl.is-active, #paperBody .mdr-del-pin.is-active, #paperBody .mdr-fig-box.is-active, #paperBody .mdr-fig-point.is-active')
+        .forEach((el) => el.classList.remove('is-active'));
+      document
+        .querySelectorAll(`#paperBody [data-comment-id="${CSS.escape(cid)}"]`)
+        .forEach((el) => el.classList.add('is-active'));
+      drawMarginConnectors();
+      return;
+    }
+
+    if (e.ctrlKey || e.metaKey) {
+      const figStage = target.closest<HTMLElement>('.mdr-fig-stage[data-fig-src]');
+      if (figStage && figStage.dataset.figSrc) {
+        e.preventDefault();
+        e.stopPropagation();
+        openFigureAnnotator(figStage.dataset.figSrc);
+        return;
+      }
+    }
+
     const mark = target.closest<HTMLElement>('mark.mdr-hl, .mdr-del-pin');
     if (mark && mark.dataset.commentId) {
       state.activeCommentId = mark.dataset.commentId;
@@ -3635,7 +4402,7 @@ function wireEvents() {
       renderReviewSidebar();
       scrollCardIntoView(mark.dataset.commentId);
       document
-        .querySelectorAll('#paperBody mark.mdr-hl.is-active, #paperBody .mdr-del-pin.is-active')
+        .querySelectorAll('#paperBody mark.mdr-hl.is-active, #paperBody .mdr-del-pin.is-active, #paperBody .mdr-fig-box.is-active, #paperBody .mdr-fig-point.is-active')
         .forEach((el) => el.classList.remove('is-active'));
       document
         .querySelectorAll(`#paperBody [data-comment-id="${CSS.escape(mark.dataset.commentId)}"]`)
@@ -3666,12 +4433,115 @@ function wireEvents() {
     openCommentComposer();
   });
 
-  document.querySelectorAll<HTMLButtonElement>('.cat-pill').forEach((p) => {
+  document.querySelectorAll<HTMLButtonElement>('#composerPopover .cat-pill').forEach((p) => {
     p.addEventListener('click', () => {
       state.composerCategory = safeCategory(p.dataset.cat || 'revision');
-      document.querySelectorAll('.cat-pill').forEach((x) => x.classList.remove('active'));
+      document.querySelectorAll('#composerPopover .cat-pill').forEach((x) => x.classList.remove('active'));
       p.classList.add('active');
     });
+  });
+
+  // Zoomed Figure Region Annotation Lightbox Controls & Drag/Click Canvas
+  $('figModalCloseBtn').addEventListener('click', closeFigureAnnotator);
+  $('figModalCancelBtn').addEventListener('click', closeFigureAnnotator);
+  $('figureAnnotateModal').addEventListener('click', (e) => {
+    if (e.target === $('figureAnnotateModal')) closeFigureAnnotator();
+  });
+  $('figModalRefreshBtn').addEventListener('click', () => {
+    if (state.figModal.rawSrc) {
+      refreshSingleImage(state.figModal.rawSrc, { triggerBtn: $('figModalRefreshBtn') });
+    }
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-fig-tool]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tool = btn.dataset.figTool === 'point' ? 'point' : 'rect';
+      state.figModal.tool = tool;
+      document.querySelectorAll<HTMLButtonElement>('[data-fig-tool]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.figTool === tool);
+      });
+      updateFigDraftUi();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('#figCatPills [data-fig-cat]').forEach((p) => {
+    p.addEventListener('click', () => {
+      state.figModal.category = safeCategory(p.dataset.figCat || 'revision');
+      document.querySelectorAll('#figCatPills [data-fig-cat]').forEach((x) => x.classList.remove('active'));
+      p.classList.add('active');
+      updateFigDraftUi();
+    });
+  });
+  $('figColorDotBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const inp = $('figAuthorInput') as HTMLInputElement;
+    openReviewerColorPicker(inp.value.trim() || getCurrentAuthorName(), $('figColorDotBtn'));
+  });
+  $('figAuthorInput').addEventListener('input', syncFigModalAuthorDot);
+  $('figModalSubmitBtn').addEventListener('click', submitFigureAnnotation);
+  $('figModalInput').addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      submitFigureAnnotation();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeFigureAnnotator();
+    }
+  });
+
+  const getFigRelCoords = (e: MouseEvent) => {
+    const imgEl = $('figModalImg') as HTMLImageElement;
+    const rect = imgEl.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    return { x, y };
+  };
+
+  $('figAnnotWrap').addEventListener('mousedown', (e) => {
+    if (!state.figModal.open || e.button !== 0) return;
+    const target = e.target as HTMLElement;
+    const existing = target.closest<HTMLElement>('[data-fig-existing-id]');
+    if (existing && existing.dataset.figExistingId) {
+      state.figModal.focusCommentId = existing.dataset.figExistingId;
+      renderFigModalExistingOverlays();
+      return;
+    }
+    const pt = getFigRelCoords(e);
+    if (!pt) return;
+    e.preventDefault();
+    if (state.figModal.tool === 'point') {
+      state.figModal.draft = { kind: 'point', x: pt.x, y: pt.y, w: 0, h: 0 };
+      updateFigDraftUi();
+      ($('figModalInput') as HTMLTextAreaElement).focus();
+      return;
+    }
+    state.figModal.dragging = true;
+    state.figModal.startX = pt.x;
+    state.figModal.startY = pt.y;
+    state.figModal.draft = { kind: 'rect', x: pt.x, y: pt.y, w: 0, h: 0 };
+    updateFigDraftUi();
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (!state.figModal.open || !state.figModal.dragging) return;
+    const pt = getFigRelCoords(e);
+    if (!pt) return;
+    const x = Math.min(state.figModal.startX, pt.x);
+    const y = Math.min(state.figModal.startY, pt.y);
+    const w = Math.abs(pt.x - state.figModal.startX);
+    const h = Math.abs(pt.y - state.figModal.startY);
+    state.figModal.draft = { kind: 'rect', x, y, w, h };
+    updateFigDraftUi();
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (!state.figModal.dragging) return;
+    state.figModal.dragging = false;
+    const d = state.figModal.draft;
+    if (d && d.kind === 'rect' && d.w < 0.015 && d.h < 0.015) {
+      state.figModal.draft = { kind: 'point', x: d.x, y: d.y, w: 0, h: 0 };
+    }
+    updateFigDraftUi();
+    ($('figModalInput') as HTMLTextAreaElement).focus();
   });
 
   $('composerCancelBtn').addEventListener('click', closePopovers);
@@ -3712,6 +4582,17 @@ function wireEvents() {
     const target = e.target as HTMLElement;
     const doc = state.doc;
     if (!doc?.filePath) return;
+
+    const inspectFig = target.closest<HTMLElement>('[data-inspect-figure]');
+    if (inspectFig) {
+      e.stopPropagation();
+      const cid = inspectFig.dataset.inspectFigure!;
+      const cObj = doc.comments?.find((x) => x.id === cid);
+      if (cObj?.imageAnchor?.src) {
+        openFigureAnnotator(cObj.imageAnchor.src, cid);
+      }
+      return;
+    }
 
     const pickAvatar = target.closest<HTMLElement>('[data-pick-author-color]');
     if (pickAvatar) {

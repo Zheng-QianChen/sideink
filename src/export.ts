@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import {
   computeRevisions,
+  describeImageRegion,
   isPathWithinRoots,
   isUncOrNetworkPath,
   loadBibliography,
@@ -758,11 +759,47 @@ export function exportPaperToLatex(
     }
     if (figSrc) {
       closeLists();
+      const normRef = (s: string) =>
+        s
+          .trim()
+          .replace(/^<|>$/g, '')
+          .replace(/\\/g, '/')
+          .split(/[?#]/)[0]
+          .replace(/^\.\//, '')
+          .toLowerCase();
+      const figNorm = normRef(figSrc);
+      const figBase = path.basename(figNorm);
+      const figMatched = activeComments.filter((c) => {
+        if (attachedIds.has(c.id) || !c.imageAnchor?.src) return false;
+        const cNorm = normRef(c.imageAnchor.src);
+        return cNorm === figNorm || (Boolean(figBase) && path.basename(cNorm) === figBase);
+      });
+      const figCommentLines: string[] = [];
+      if (figMatched.length > 0) {
+        for (const c of figMatched) attachedIds.add(c.id);
+        const enriched = figMatched.map((c) => {
+          const a = c.imageAnchor!;
+          const reg = describeImageRegion(a, 'zh-CN');
+          const coord =
+            a.kind === 'point'
+              ? `point(${(a.x * 100).toFixed(0)}%, ${(a.y * 100).toFixed(0)}%)`
+              : `x=${(a.x * 100).toFixed(0)}%, y=${(a.y * 100).toFixed(0)}%, ${(a.w * 100).toFixed(0)}%×${(a.h * 100).toFixed(0)}%`;
+          return { ...c, quote: `[图 ${path.basename(a.src)} · ${reg} (${coord})]` };
+        });
+        figCommentLines.push(...formatLatexAnchoredComments(enriched, latexCommentStyle));
+      }
+      if (latexCommentStyle === 'percent' && figCommentLines.length > 0) {
+        out.push(...figCommentLines);
+      }
       out.push('\\begin{figure}[htbp]');
       out.push('\\centering');
       out.push(`\\includegraphics[width=0.85\\linewidth]{\\detokenize{${figSrc.replace(/[{}]/g, '')}}}`);
       if (figAlt) out.push(`\\caption{${convertInlineMarkdownToLatex(figAlt, footnoteDefs)}}`);
       out.push('\\end{figure}');
+      // todonotes MUST sit outside the float environment to avoid LaTeX compilation errors
+      if (latexCommentStyle === 'todonotes' && figCommentLines.length > 0) {
+        out.push(...figCommentLines);
+      }
       i++;
       continue;
     }

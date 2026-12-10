@@ -420,6 +420,61 @@
     </button>
   </div>
 
+  <!-- Zoomed Figure Region Annotation Lightbox Modal (Ctrl/Cmd + Click or Hover Annotate Button) -->
+  <div class="fig-modal-backdrop" id="figureAnnotateModal" role="dialog" aria-modal="true">
+    <div class="fig-modal">
+      <div class="fig-modal-head">
+        <div class="fig-modal-head-left">
+          <strong class="fig-modal-filename" id="figModalFileName">figure.png</strong>
+          <div class="segmented segmented-subtle fig-mode-seg">
+            <button type="button" class="active" data-fig-tool="rect" id="figToolRectBtn">框选矩形</button>
+            <button type="button" data-fig-tool="point" id="figToolPointBtn">落点标记</button>
+          </div>
+          <span class="fig-region-pill" id="figModalRegionPill">拖拽框选区域</span>
+        </div>
+        <div class="fig-modal-head-right">
+          <button type="button" class="btn ghost" id="figModalRefreshBtn" title="从磁盘刷新原图">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            <span id="figModalRefreshLabel">刷新原图</span>
+          </button>
+          <button type="button" class="drawer-close-btn" id="figModalCloseBtn" title="关闭 (Esc)">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="fig-modal-body">
+        <div class="fig-stage-pane" id="figModalStagePane">
+          <div class="fig-annot-wrap" id="figAnnotWrap">
+            <img id="figModalImg" alt="" draggable="false" />
+            <div class="fig-annot-existing" id="figAnnotExisting"></div>
+            <div class="fig-annot-draft" id="figAnnotDraft" style="display:none;"></div>
+          </div>
+          <div class="fig-stage-hint" id="figModalDragTip">在左侧图片上拖拽框选需要修改的区域（或点击落点）</div>
+        </div>
+        <div class="fig-composer-pane">
+          <div class="composer-author-row">
+            <button type="button" class="reviewer-dot-btn rc-amber" id="figColorDotBtn" title="点击选择该审阅人颜色"></button>
+            <span class="composer-author-lbl" id="figAuthorLabel">审阅人</span>
+            <input type="text" class="composer-author-input" id="figAuthorInput" list="reviewerAuthorList" placeholder="输入姓名（如：作者 / 导师 / 审稿人）" autocomplete="off" />
+          </div>
+          <div class="cat-pills fig-cat-pills" id="figCatPills">
+            <button type="button" class="cat-pill active" data-fig-cat="revision"><span class="cat-dot cat-dot-revision"></span><span class="cat-lbl">修改建议</span></button>
+            <button type="button" class="cat-pill" data-fig-cat="polish"><span class="cat-dot cat-dot-polish"></span><span class="cat-lbl">语言润色</span></button>
+            <button type="button" class="cat-pill" data-fig-cat="citation"><span class="cat-dot cat-dot-citation"></span><span class="cat-lbl">引用补充</span></button>
+            <button type="button" class="cat-pill" data-fig-cat="question"><span class="cat-dot cat-dot-question"></span><span class="cat-lbl">疑问讨论</span></button>
+            <button type="button" class="cat-pill" data-fig-cat="praise"><span class="cat-dot cat-dot-praise"></span><span class="cat-lbl">保留亮点</span></button>
+          </div>
+          <textarea class="fig-modal-textarea" id="figModalInput" placeholder="写下对图片框选区域的修改建议（Ctrl+Enter 快速保存）..."></textarea>
+          <div class="fig-modal-snapshot-hint" id="figModalSnapshotHint">自动保存带框快照至 .md-review/annotated/ 供 AI 直观查看（不改原图）</div>
+          <div class="fig-modal-actions">
+            <button type="button" class="btn ghost" id="figModalCancelBtn">取消</button>
+            <button type="button" class="btn primary" id="figModalSubmitBtn">保存图片批注</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Floating Per-Reviewer Color Swatch Picker (Word-style) -->
   <div class="color-picker-popover" id="reviewerColorPopover" role="dialog">
     <div class="color-picker-head" id="reviewerColorPopoverTitle">为审阅人选色</div>

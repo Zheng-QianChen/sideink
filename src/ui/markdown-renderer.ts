@@ -19,6 +19,19 @@ export interface CommentReplyUI {
   createdAt: string;
 }
 
+export interface ImageAnchorUI {
+  src: string;
+  kind: 'rect' | 'point';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  naturalWidth?: number;
+  naturalHeight?: number;
+  annotatedImagePath?: string;
+  imageMtimeMs?: number;
+}
+
 export interface ReviewCommentUI {
   id: string;
   quote: string;
@@ -33,6 +46,53 @@ export interface ReviewCommentUI {
   createdAt: string;
   updatedAt: string;
   replies: CommentReplyUI[];
+  imageAnchor?: ImageAnchorUI;
+}
+
+export function normalizeImageRef(src: string | undefined | null): string {
+  const s = (src || '')
+    .trim()
+    .replace(/^<|>$/g, '')
+    .replace(/\\/g, '/')
+    .split(/[?#]/)[0]
+    .replace(/^\.\//, '');
+  try {
+    return decodeURIComponent(s).toLowerCase();
+  } catch {
+    return s.toLowerCase();
+  }
+}
+
+export function imageRefsMatch(a: string | undefined | null, b: string | undefined | null): boolean {
+  const na = normalizeImageRef(a);
+  const nb = normalizeImageRef(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const ba = na.split('/').pop() || '';
+  const bb = nb.split('/').pop() || '';
+  return Boolean(ba && ba === bb);
+}
+
+export function describeImageRegionUi(anchor: ImageAnchorUI, lang: 'zh-CN' | 'en' = 'zh-CN'): string {
+  if (anchor.kind === 'rect' && anchor.w <= 0.001 && anchor.h <= 0.001) {
+    return lang === 'en' ? 'Full figure' : '整图';
+  }
+  const cx = anchor.kind === 'point' ? anchor.x : anchor.x + anchor.w / 2;
+  const cy = anchor.kind === 'point' ? anchor.y : anchor.y + anchor.h / 2;
+  const col = cx < 0.33 ? 0 : cx > 0.67 ? 2 : 1;
+  const row = cy < 0.33 ? 0 : cy > 0.67 ? 2 : 1;
+  if (lang === 'en') {
+    return [
+      ['Top-Left', 'Top-Center', 'Top-Right'],
+      ['Mid-Left', 'Center', 'Mid-Right'],
+      ['Bottom-Left', 'Bottom-Center', 'Bottom-Right'],
+    ][row][col];
+  }
+  return [
+    ['左上区域', '中上区域', '右上区域'],
+    ['左侧区域', '中央区域', '右侧区域'],
+    ['左下区域', '中下区域', '右下区域'],
+  ][row][col];
 }
 
 export interface BibEntryUI {
@@ -278,9 +338,9 @@ export function renderAcademicMarkdown(
       const widthAttr = widthM ? ` data-img-width="${escapeHtml(widthM[1])}"` : '';
       const cached = images[src];
       if (cached) {
-        return `<figure class="mdr-figure"><img src="${escapeHtml(cached)}" alt="${escapeHtml(alt)}"${widthAttr} />${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}</figure>`;
+        return `<figure class="mdr-figure" data-fig-src="${escapeHtml(src)}"><div class="mdr-fig-stage" data-fig-src="${escapeHtml(src)}"><img src="${escapeHtml(cached)}" data-raw-src="${escapeHtml(src)}" alt="${escapeHtml(alt)}"${widthAttr} /><div class="mdr-fig-overlays" data-fig-overlays="${escapeHtml(src)}"></div></div>${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}</figure>`;
       }
-      return `<figure class="mdr-figure mdr-figure-loading"><img data-pending-src="${escapeHtml(src)}" alt="${escapeHtml(alt)}"${widthAttr} /><div class="mdr-figure-placeholder">正在加载图片：${escapeHtml(alt || src)}</div>${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}</figure>`;
+      return `<figure class="mdr-figure mdr-figure-loading" data-fig-src="${escapeHtml(src)}"><div class="mdr-fig-stage" data-fig-src="${escapeHtml(src)}"><img data-pending-src="${escapeHtml(src)}" data-raw-src="${escapeHtml(src)}" alt="${escapeHtml(alt)}"${widthAttr} /><div class="mdr-fig-overlays" data-fig-overlays="${escapeHtml(src)}"></div></div><div class="mdr-figure-placeholder">正在加载图片：${escapeHtml(alt || src)}</div>${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}</figure>`;
     });
 
   // 4. Extract footnote definitions outside code blocks
@@ -409,9 +469,9 @@ export function renderAcademicMarkdown(
       if (!rawHref || /^https?:\/\//i.test(rawHref)) {
         return `<figure class="mdr-figure mdr-figure-missing"><div class="mdr-figure-placeholder">离线策略未加载远程图片：${escapeHtml(alt || rawHref)}</div>${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}</figure>`;
       }
-      return `<figure class="mdr-figure mdr-figure-loading"><img data-pending-src="${escapeHtml(rawHref)}" alt="${escapeHtml(alt || '')}" ${title ? `title="${escapeHtml(title)}"` : ''} /><div class="mdr-figure-placeholder">正在加载图片：${escapeHtml(alt || rawHref)}</div>${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}</figure>`;
+      return `<figure class="mdr-figure mdr-figure-loading" data-fig-src="${escapeHtml(rawHref)}"><div class="mdr-fig-stage" data-fig-src="${escapeHtml(rawHref)}"><img data-pending-src="${escapeHtml(rawHref)}" data-raw-src="${escapeHtml(rawHref)}" alt="${escapeHtml(alt || '')}" ${title ? `title="${escapeHtml(title)}"` : ''} /><div class="mdr-fig-overlays" data-fig-overlays="${escapeHtml(rawHref)}"></div></div><div class="mdr-figure-placeholder">正在加载图片：${escapeHtml(alt || rawHref)}</div>${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}</figure>`;
     }
-    return `<figure class="mdr-figure"><img src="${escapeHtml(resolved)}" alt="${escapeHtml(alt || '')}" ${title ? `title="${escapeHtml(title)}"` : ''} />${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}</figure>`;
+    return `<figure class="mdr-figure" data-fig-src="${escapeHtml(rawHref)}"><div class="mdr-fig-stage" data-fig-src="${escapeHtml(rawHref)}"><img src="${escapeHtml(resolved)}" data-raw-src="${escapeHtml(rawHref)}" alt="${escapeHtml(alt || '')}" ${title ? `title="${escapeHtml(title)}"` : ''} /><div class="mdr-fig-overlays" data-fig-overlays="${escapeHtml(rawHref)}"></div></div>${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}</figure>`;
   };
 
   // Compute exact 1-based Markdown source line numbers for each top-level block and list item
@@ -611,6 +671,32 @@ export interface ApplyCommentsResult {
   anchorOrder: Map<string, number>;
 }
 
+export const FIG_REFRESH_SVG =
+  '<svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
+export const FIG_ANNOTATE_SVG =
+  '<svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="4 2"/><path d="M12 8v8"/><path d="M8 12h8"/></svg>';
+export const FIG_SOURCE_SVG =
+  '<svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>';
+
+export function enhanceReadModeFigures(
+  container: HTMLElement,
+  labels: { refreshTitle: string; annotateLabel: string; annotateTitle: string },
+) {
+  const stages = Array.from(container.querySelectorAll<HTMLElement>('.mdr-fig-stage[data-fig-src]'));
+  for (const stage of stages) {
+    if (stage.querySelector('.mdr-fig-actions')) continue;
+    const rawSrc = stage.dataset.figSrc || '';
+    if (!rawSrc) continue;
+    const bar = document.createElement('div');
+    bar.className = 'mdr-fig-actions';
+    bar.innerHTML = `
+      <button type="button" class="mdr-fig-btn" data-fig-refresh="${escapeHtml(rawSrc)}" title="${escapeHtml(labels.refreshTitle)}">${FIG_REFRESH_SVG}</button>
+      <button type="button" class="mdr-fig-btn" data-fig-annotate="${escapeHtml(rawSrc)}" title="${escapeHtml(labels.annotateTitle)}">${FIG_ANNOTATE_SVG}<span>${escapeHtml(labels.annotateLabel)}</span></button>
+    `;
+    stage.appendChild(bar);
+  }
+}
+
 export function applyCommentHighlights(
   container: HTMLElement,
   comments: ReviewCommentUI[],
@@ -656,7 +742,47 @@ export function applyCommentHighlights(
     return pin;
   };
 
+  // Clear any prior figure overlays in Read mode
+  container.querySelectorAll('.mdr-fig-overlays').forEach((el) => {
+    el.innerHTML = '';
+  });
+  const figOverlayCounts = new Map<HTMLElement, number>();
+  const figStages = Array.from(container.querySelectorAll<HTMLElement>('.mdr-fig-stage[data-fig-src]'));
+
   for (const comment of visible) {
+    // Handle Figure Region / Point Annotations directly on their .mdr-fig-stage!
+    if (comment.imageAnchor?.src) {
+      const stage = figStages.find((st) => imageRefsMatch(st.dataset.figSrc, comment.imageAnchor!.src));
+      if (stage) {
+        const overlayHost = stage.querySelector<HTMLElement>('.mdr-fig-overlays') || stage;
+        const idx = (figOverlayCounts.get(stage) || 0) + 1;
+        figOverlayCounts.set(stage, idx);
+        const a = comment.imageAnchor;
+        const colorKey = getColorKey(comment);
+        const el = document.createElement('div');
+        const isActive = activeCommentId === comment.id;
+        if (a.kind === 'point' || (a.w <= 0.001 && a.h <= 0.001)) {
+          el.className = `mdr-fig-point mdr-fig-rc-${colorKey}${isActive ? ' is-active' : ''}${comment.status === 'resolved' ? ' is-resolved' : ''}`;
+          el.style.left = `${(a.x * 100).toFixed(2)}%`;
+          el.style.top = `${(a.y * 100).toFixed(2)}%`;
+          el.innerHTML = `<span class="mdr-fig-badge">${idx}</span>`;
+        } else {
+          el.className = `mdr-fig-box mdr-fig-rc-${colorKey}${isActive ? ' is-active' : ''}${comment.status === 'resolved' ? ' is-resolved' : ''}`;
+          el.style.left = `${(a.x * 100).toFixed(2)}%`;
+          el.style.top = `${(a.y * 100).toFixed(2)}%`;
+          el.style.width = `${(a.w * 100).toFixed(2)}%`;
+          el.style.height = `${(a.h * 100).toFixed(2)}%`;
+          el.innerHTML = `<span class="mdr-fig-badge">${idx}</span>`;
+        }
+        el.dataset.commentId = comment.id;
+        el.dataset.figSrc = a.src;
+        el.title = `${comment.author}: ${comment.body.slice(0, 120)}`;
+        overlayHost.appendChild(el);
+        anchoredIds.add(comment.id);
+        anchorOrder.set(comment.id, Math.max(1, (comment.lineHint || 1) * 40 + idx));
+        continue;
+      }
+    }
     let { fullText, runs } = collectTextRuns(container, true);
     let span = findBestQuoteSpan(fullText, comment.quote, comment.prefix, comment.suffix);
     if (!span) {

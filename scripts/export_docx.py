@@ -207,10 +207,43 @@ def strip_md_syntax(q: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def describe_image_region_zh(anchor: Dict) -> str:
+    kind = anchor.get("kind", "rect")
+    x = float(anchor.get("x", 0.0))
+    y = float(anchor.get("y", 0.0))
+    w = float(anchor.get("w", 0.0))
+    h = float(anchor.get("h", 0.0))
+    if kind == "rect" and w <= 0.001 and h <= 0.001:
+        return "整图"
+    cx = x if kind == "point" else x + w / 2.0
+    cy = y if kind == "point" else y + h / 2.0
+    col = 0 if cx < 0.33 else (2 if cx > 0.67 else 1)
+    row = 0 if cy < 0.33 else (2 if cy > 0.67 else 1)
+    grid = [
+        ["左上区域", "中上区域", "右上区域"],
+        ["左侧区域", "中央区域", "右侧区域"],
+        ["左下区域", "中下区域", "右下区域"],
+    ]
+    label = grid[row][col]
+    if kind == "point":
+        return f"{label} ({x * 100:.0f}%, {y * 100:.0f}%)"
+    return f"{label} (x={x * 100:.0f}%, y={y * 100:.0f}%, {w * 100:.0f}%×{h * 100:.0f}%)"
+
+
+def norm_img_ref(src: str) -> str:
+    s = (src or "").strip().strip("<>").replace("\\", "/")
+    s = s.split("?")[0].split("#")[0]
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lower()
+
+
 def format_comment_body(c: Dict) -> str:
     cat = CATEGORY_LABELS.get(c.get("category", "revision"), c.get("category", "批注"))
     status = "已解决" if c.get("status") == "resolved" else "待处理"
-    lines = [f"[{cat} · {status}] {c.get('body', '').strip()}"]
+    anchor = c.get("imageAnchor")
+    prefix = f"[图片标注 · {describe_image_region_zh(anchor)}] " if isinstance(anchor, dict) and anchor.get("src") else ""
+    lines = [f"{prefix}[{cat} · {status}] {c.get('body', '').strip()}"]
     for rep in c.get("replies") or []:
         author = rep.get("author") or "Reply"
         lines.append(f"↳ {author}: {rep.get('body', '').strip()}")
@@ -675,15 +708,35 @@ def export_docx(payload: Dict) -> Dict:
 
         if fig_src:
             img_abs = resolve_safe_docx_image(fig_src, md_dir, ws_dir)
+            anchor_run = None
             if img_abs:
                 ip = doc.add_paragraph()
                 ip.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                ip.add_run().add_picture(img_abs, width=Inches(5.2))
+                ir = ip.add_run()
+                ir.add_picture(img_abs, width=Inches(5.2))
+                anchor_run = ir
             if fig_alt:
                 cap = doc.add_paragraph()
                 cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 cr = cap.add_run(fig_alt)
                 apply_run_font(cr, font_size=9.5, italic=True, color=RGBColor(0x47, 0x55, 0x69))
+                anchor_run = cr
+            # Attach any figure-region review comments matching this image src directly to the caption or image run!
+            if anchor_run is not None and hasattr(doc, "add_comment"):
+                fig_norm = norm_img_ref(fig_src)
+                fig_base = os.path.basename(fig_norm)
+                for c in active_comments:
+                    if c["id"] in attached_ids:
+                        continue
+                    ia = c.get("imageAnchor")
+                    if not isinstance(ia, dict) or not ia.get("src"):
+                        continue
+                    c_norm = norm_img_ref(ia["src"])
+                    if c_norm == fig_norm or (fig_base and os.path.basename(c_norm) == fig_base):
+                        author = c.get("author") or "Reviewer"
+                        initials = "".join(w[0].upper() for w in author.split()[:2]) or "R"
+                        doc.add_comment([anchor_run], text=format_comment_body(c), author=author, initials=initials)
+                        attached_ids.add(c["id"])
             i += 1
             continue
 

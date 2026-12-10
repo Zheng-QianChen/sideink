@@ -164,7 +164,13 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
     assert.equal(lib.loadLocalImageDataUri(mdPath, path.join(os.tmpdir(), 'outside.png'), wsDir).ok, false);
     assert.equal(lib.loadLocalImageDataUri(mdPath, 'fig 1.png', wsDir).ok, true);
 
-    // Seed baseline + comment on Abstract & body paragraph, then apply edit
+    // Partial-write PNG integrity guard + image fingerprint detection
+    assert.equal(lib.isCompleteImageBuffer(png1x1, '.png'), true);
+    assert.equal(lib.isCompleteImageBuffer(png1x1.subarray(0, 24), '.png'), false, 'Truncated PNG without IEND must be rejected');
+    const fpBefore = lib.getImageFingerprints(mdPath, ['fig 1.png'], wsDir);
+    assert.ok(fpBefore['fig 1.png'], 'Expected image fingerprint for fig 1.png');
+
+    // Seed baseline + comment on Abstract, body paragraph & Figure region, then apply edit
     const sc = lib.loadOrInitSidecar(mdPath, baselineMd);
     sc.comments.push(
       {
@@ -197,11 +203,36 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
         updatedAt: new Date().toISOString(),
         replies: [],
       },
+      {
+        id: 'c_fig',
+        quote: '[Fig] fig 1.png · Top-Right',
+        prefix: '',
+        suffix: '',
+        headingContext: 'Deep Subheading',
+        lineHint: 15,
+        body: 'Enlarge legend font in the top-right panel.',
+        author: 'Reviewer',
+        category: 'polish',
+        status: 'open',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        replies: [],
+        imageAnchor: {
+          src: 'fig 1.png',
+          kind: 'rect',
+          x: 0.62,
+          y: 0.12,
+          w: 0.3,
+          h: 0.25,
+          naturalWidth: 800,
+          naturalHeight: 500,
+        },
+      },
     );
     lib.saveSidecar(mdPath, sc);
     fs.writeFileSync(mdPath, editedMd, 'utf8');
 
-    // Test LaTeX export: inline `% [MD-REVIEW]` comments anchored directly above matching blocks + Track Changes
+    // Test LaTeX export: inline `% [MD-REVIEW]` comments anchored directly above matching blocks & figures + Track Changes
     const texPercent = lib.exportPaperToLatex(mdPath, {
       outputPath: path.join(wsDir, 'paper-percent.tex'),
       includeComments: true,
@@ -209,7 +240,7 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
       latexCommentStyle: 'percent',
       workspaceRoot: wsDir,
     });
-    assert.equal(texPercent.anchoredComments, 2);
+    assert.equal(texPercent.anchoredComments, 3);
     assert.equal(texPercent.appendixComments, 0);
     const texStr = fs.readFileSync(texPercent.outputPath, 'utf8');
     assert.ok(texStr.includes('\\$50-\\$100'), 'Currency $50-$100 mangled in .tex');
@@ -220,17 +251,28 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
       texStr.indexOf('% [MD-REVIEW | citation/open]') < texStr.indexOf('accelerated'),
       'Inline % comment was NOT placed directly above its anchored paragraph!',
     );
+    assert.ok(
+      texStr.includes('Enlarge legend font in the top-right panel.') &&
+        texStr.indexOf('Enlarge legend font') < texStr.indexOf('\\begin{figure}'),
+      'Figure comment in percent mode was NOT placed directly before \\begin{figure}!',
+    );
 
-    // Test LaTeX export: visible PDF `\todo[inline]` annotations
+    // Test LaTeX export: visible PDF `\todo[inline]` annotations (figure todo MUST be outside float after \end{figure}!)
     const texTodo = lib.exportPaperToLatex(mdPath, {
       outputPath: path.join(wsDir, 'paper-todo.tex'),
       includeComments: true,
       latexCommentStyle: 'todonotes',
       workspaceRoot: wsDir,
     });
+    assert.equal(texTodo.anchoredComments, 3);
+    assert.equal(texTodo.appendixComments, 0);
     const todoStr = fs.readFileSync(texTodo.outputPath, 'utf8');
     assert.ok(todoStr.includes('\\usepackage[colorinlistoftodos,textsize=footnotesize]{todonotes}'));
     assert.ok(todoStr.includes('\\todo[inline,color=cyan!25]{'));
+    assert.ok(
+      todoStr.indexOf('\\end{figure}') < todoStr.indexOf('Enlarge legend font'),
+      'Figure \\todo[inline] must be placed safely AFTER \\end{figure}!',
+    );
 
     // Reject-all creates backup in sidecar.history
     lib.rejectAllRevisions(mdPath);
@@ -370,6 +412,106 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
       ).json();
       assert.equal(badMtime.isError, true);
 
+      // Verify figure annotation snapshot creation + dual-track get_review_comments + image fingerprint update + snapshot cleanup
+      const pngDataUri = `data:image/png;base64,${png1x1.toString('base64')}`;
+      const figAddRes = await (
+        await fetch(`http://127.0.0.1:${localUrl.port}/api/tool`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-MD-Review-Token': token },
+          body: JSON.stringify({
+            name: 'review_add_comment',
+            arguments: {
+              filePath: mdPath,
+              quote: '[Fig] fig 1.png · Top-Right',
+              body: 'Check axis ticks in the boxed region.',
+              category: 'revision',
+              author: 'Tester',
+              imageAnchor: {
+                src: 'fig 1.png',
+                kind: 'rect',
+                x: 0.65,
+                y: 0.1,
+                w: 0.25,
+                h: 0.25,
+                naturalWidth: 1000,
+                naturalHeight: 600,
+              },
+              annotatedImageDataUri: pngDataUri,
+            },
+          }),
+        })
+      ).json();
+      assert.ok(!figAddRes.isError, 'review_add_comment with imageAnchor failed');
+      const createdFigComment = figAddRes.structuredContent.comment;
+      assert.ok(createdFigComment.imageAnchor?.annotatedImagePath, 'Expected annotatedImagePath');
+      const snapAbsPath = path.join(wsDir, '.md-review', createdFigComment.imageAnchor.annotatedImagePath);
+      assert.ok(fs.existsSync(snapAbsPath), 'Annotated snapshot PNG must exist on disk');
+
+      // Dual-track delivery in get_review_comments (structured coords + absolute snapshot path for read_file)
+      const getCommentsRpc = await s.rpc('tools/call', {
+        name: 'get_review_comments',
+        arguments: { filePath: mdPath, status: 'open' },
+      });
+      const commentsText = getCommentsRpc.result.content[0].text;
+      assert.ok(commentsText.includes('图片锚点: "fig 1.png"') && commentsText.includes('top-right'), `get_review_comments missing Figure Anchor line:\n${commentsText}`);
+      assert.ok(commentsText.includes('标注红框快照') && commentsText.includes('read_file') && commentsText.includes(snapAbsPath), 'get_review_comments missing snapshot read_file path');
+
+      // AI Reviewer tool add_review_comment also accepts imageAnchor
+      const aiFigRpc = await s.rpc('tools/call', {
+        name: 'add_review_comment',
+        arguments: {
+          filePath: mdPath,
+          quote: '[Fig] fig 1.png',
+          body: 'AI note: consider adding error bars to panel b.',
+          category: 'question',
+          imageAnchor: { src: 'fig 1.png', kind: 'point', x: 0.5, y: 0.5, w: 0, h: 0 },
+        },
+      });
+      assert.ok(!aiFigRpc.result.isError, 'add_review_comment with imageAnchor failed');
+      assert.equal(aiFigRpc.result.structuredContent.imageAnchor?.kind, 'point');
+
+      // Image fingerprint updates immediately when figure is overwritten on disk
+      const mtime1 = await (
+        await fetch(`http://127.0.0.1:${localUrl.port}/api/tool`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-MD-Review-Token': token },
+          body: JSON.stringify({
+            name: 'review_check_mtime',
+            arguments: { filePath: mdPath, workspaceRoot: wsDir, imageSrcs: ['fig 1.png'] },
+          }),
+        })
+      ).json();
+      const fp1 = mtime1.structuredContent?.imageFingerprints?.['fig 1.png'];
+      assert.ok(fp1, 'Expected imageFingerprint from review_check_mtime');
+      const figAbs = path.join(figDir, 'fig 1.png');
+      const pngPadded = Buffer.concat([png1x1.subarray(0, png1x1.length - 12), Buffer.from([0, 0, 0, 0, 0x74, 0x45, 0x58, 0x74, 0, 0, 0, 0]), png1x1.subarray(png1x1.length - 12)]);
+      fs.writeFileSync(figAbs, pngPadded);
+      const mtime2 = await (
+        await fetch(`http://127.0.0.1:${localUrl.port}/api/tool`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-MD-Review-Token': token },
+          body: JSON.stringify({
+            name: 'review_check_mtime',
+            arguments: { filePath: mdPath, workspaceRoot: wsDir, imageSrcs: ['fig 1.png'] },
+          }),
+        })
+      ).json();
+      const fp2 = mtime2.structuredContent?.imageFingerprints?.['fig 1.png'];
+      assert.notEqual(fp1, fp2, 'imageFingerprint must change when figure file is updated on disk');
+      // Restore valid 1x1 PNG before .docx export
+      fs.writeFileSync(figAbs, png1x1);
+
+      // Deleting figure comment automatically cleans up its .md-review/annotated/<id>.png file!
+      await fetch(`http://127.0.0.1:${localUrl.port}/api/tool`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-MD-Review-Token': token },
+        body: JSON.stringify({
+          name: 'review_delete_comment',
+          arguments: { filePath: mdPath, commentId: createdFigComment.id },
+        }),
+      });
+      assert.equal(fs.existsSync(snapAbsPath), false, 'Deleting figure comment must clean up annotated PNG snapshot');
+
       // Real .docx export with BOTH native Word comments AND native OOXML <w:ins>/<w:del> Track Changes!
       const pyReady = Boolean(cfgResp.result.structuredContent.pythonDocx?.available);
       if (pyReady) {
@@ -395,10 +537,10 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
         const pyCmd = pyTokens[0];
         const pyPrefix = pyTokens.slice(1);
         const pyInspect =
-          'import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); doc=z.read("word/document.xml").decode(); com=z.read("word/comments.xml").decode() if "word/comments.xml" in z.namelist() else ""; print(int("<w:ins " in doc), int("<w:del " in doc), int("<w:delText" in doc), int("Clarify scaling complexity" in com), int("Local MD/MC Algorithms" in doc), int("未自动定位的审阅批注" not in doc))';
+          'import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); doc=z.read("word/document.xml").decode(); com=z.read("word/comments.xml").decode() if "word/comments.xml" in z.namelist() else ""; print(int("<w:ins " in doc), int("<w:del " in doc), int("<w:delText" in doc), int("Clarify scaling complexity" in com), int("Enlarge legend font" in com), int("Local MD/MC Algorithms" in doc), int("未自动定位的审阅批注" not in doc))';
         const flags = execFileSync(pyCmd, [...pyPrefix, '-c', pyInspect, outDocx], { encoding: 'utf8' }).trim();
-        assert.equal(flags, '1 1 1 1 1 1', `Expected native OOXML ins/del/delText/comments/refs/no-appendix; got: ${flags}`);
-        console.log('[PASS] 3a-docx. Native Word OOXML <w:ins>, <w:del>, <w:delText>, word/comments.xml & References verified!');
+        assert.equal(flags, '1 1 1 1 1 1 1', `Expected native OOXML ins/del/delText/comments/figComment/refs/no-appendix; got: ${flags}`);
+        console.log('[PASS] 3a-docx. Native Word OOXML <w:ins>, <w:del>, <w:delText>, figure comments, word/comments.xml & References verified!');
       } else {
         console.log('[SKIP] 3a-docx. python-docx not installed in this environment');
       }

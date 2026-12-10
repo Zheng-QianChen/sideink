@@ -25,9 +25,9 @@ Once the user replies (or asks to keep defaults), immediately call **`configure_
 
 - `open_md_review(filePath?, workspaceRoot?, viewMode?)` — Opens (or updates) a Markdown file in **MarkReview**. Renders inside the host UI on MCP Apps clients, or automatically opens/refreshes a local browser tab on CLI/text hosts (Codex, DSH).
 - `configure_md_review(...)` — Reads/persists user preferences (language, appearance theme, markup colors, font, zoom, export annotation defaults, AI resolve habit), checks `python-docx` availability, and completes first-run onboarding.
-- `get_review_comments(filePath, status?, limit?)` — Reads sidecar review comments (`open`, `resolved`, or `all`) plus current Track Changes summary without modifying the source `.md` file.
+- `get_review_comments(filePath, status?, limit?)` — Reads sidecar review comments (`open`, `resolved`, or `all`) plus current Track Changes summary without modifying the source `.md` file. For visual figure annotations (`imageAnchor`), also returns normalized & pixel coordinates, region label, and the absolute path to the boxed visual snapshot in `.md-review/annotated/<commentId>.png` so multimodal AI agents can inspect the exact boxed area with `read_file`.
 - `save_review_baseline(filePath, label?)` — Snapshots the current `.md` file as the **Track Changes baseline** BEFORE revising so deletions and insertions render cleanly for per-hunk Accept/Reject.
-- `add_review_comment(filePath, quote, body, category?, author?, ...)` — Adds a clean sidecar review comment anchored to `quote` under the dedicated **AI Reviewer** role (`AI 审稿人` / `AI Reviewer`, with its own reserved color & sparkle badge). Automatically detects `prefix`, `suffix`, `headingContext`, and `lineHint` from the `.md` file.
+- `add_review_comment(filePath, quote, body, category?, author?, imageAnchor?, ...)` — Adds a clean sidecar review comment anchored to `quote` (or a normalized `[0..1]` figure region via `imageAnchor`) under the dedicated **AI Reviewer** role (`AI 审稿人` / `AI Reviewer`, with its own reserved color & sparkle badge). Automatically detects `prefix`, `suffix`, `headingContext`, and `lineHint` from the `.md` file.
 - `reply_review_comment(filePath, commentId, body, author?, resolve?)` — Adds a reply under the dedicated **AI Reviewer** role to an existing comment thread in the sidecar file (optionally marking it resolved).
 - `export_reviewed_paper(filePath, format, outputPath?, includeComments?, includeResolved?, includeTrackChanges?, latexCommentStyle?, workspaceRoot?)` — Exports the paper to Microsoft Word (`.docx` with native Word comments + optional native Word Track Changes `<w:ins>`/`<w:del>` + BibTeX References) or LaTeX (`.tex` with inline anchored `% [MD-REVIEW]` / `\todo{}` comments + optional Track Changes).
 
@@ -35,17 +35,18 @@ Once the user replies (or asks to keep defaults), immediately call **`configure_
 
 When the user asks you to revise a paper based on comments in MarkReview (whether sent directly via `Send to AI` or pasted via `Copy Notes`):
 
-1. **Read the file & comments** — Call `get_review_comments` if comment details are not already in the prompt, and read the target `.md` file.
+1. **Read the file, comments & figure snapshots** — Call `get_review_comments` if comment details are not already in the prompt, and read the target `.md` file. If any comment includes an **Annotated Visual Snapshot** path (`.md-review/annotated/<commentId>.png`), inspect it with `read_file` to see the exact boxed region on the figure before regenerating charts or revising captions.
 2. **Preserve existing unreviewed baselines** — Check `pendingChangesCount` from `get_review_comments`:
    - If `pendingChangesCount == 0`, call `save_review_baseline(filePath, "Before AI revision")` BEFORE editing so your changes appear as Track Changes.
    - If `pendingChangesCount > 0`, do **NOT** overwrite the baseline (otherwise earlier unreviewed Track Changes would be hidden!).
-3. **Edit the `.md` file directly** using your host's native file-editing tool. Keep the `.md` file 100% clean — NEVER inject raw comment syntax into the paper prose.
+3. **Edit the `.md` file (or regenerate figures) directly** using your host's native tools. Keep the `.md` file 100% clean — NEVER inject raw comment syntax into the paper prose. When you regenerate a local figure file on disk, MarkReview automatically detects the new `mtime:size` fingerprint and hot-refreshes the figure in the paper (even while unsaved `.md` edits are open) — users can also click the per-figure refresh button anytime.
 4. **Reply or annotate under the dedicated AI Reviewer role** — Call `reply_review_comment` for each addressed human comment explaining briefly what you changed (following `aiResolveAfterEdit`, default `resolve: false`). When asked to peer-review or critique a paper, call `add_review_comment(filePath, quote, body, category)` so your comments appear with the dedicated **AI Reviewer** sparkle badge and signature color without touching the `.md` file.
 5. **Sync the reviewer UI** — MarkReview automatically polls disk/sidecar changes every few seconds and syncs silently while preserving scroll position. Only call `open_md_review(filePath)` again if the user explicitly asked to open/reopen the reviewer.
 
 ## Sidecar Storage Convention
 
-Comments, baselines, and automatic pre-reject backups live cleanly beside each Markdown file in:
-`<file-directory>/.md-review/<filename>.review.json`
+Comments, baselines, automatic pre-reject backups, and boxed figure snapshots live cleanly beside each Markdown file in:
+- `<file-directory>/.md-review/<filename>.review.json`
+- `<file-directory>/.md-review/annotated/<commentId>.png` (auto-deleted when the comment is deleted; original figure files are never modified)
 
 The source `.md` file remains 100% clean and shareable across Antigravity, Cursor, ZCode, DSH, and Codex.

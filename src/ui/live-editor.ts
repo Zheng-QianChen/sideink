@@ -27,9 +27,14 @@ import { tags } from '@lezer/highlight';
 import katex from 'katex';
 import { computeRevisions, type RevisionHunk } from '../shared/diff-engine.js';
 import {
+  FIG_ANNOTATE_SVG,
+  FIG_REFRESH_SVG,
+  FIG_SOURCE_SVG,
   buildTrackChangesMarkdown,
+  imageRefsMatch,
   renderAcademicMarkdown,
   type BibEntryUI,
+  type ImageAnchorUI,
   type ReviewCommentUI,
   type TocHeading,
 } from './markdown-renderer.js';
@@ -46,7 +51,10 @@ export interface LiveTocHeading extends TocHeading {
   pos: number;
 }
 
-export type ImageLoaderFn = (rawSrc: string) => Promise<{ ok: boolean; dataUri?: string; reason?: string }>;
+export type ImageLoaderFn = (
+  rawSrc: string,
+  options?: { force?: boolean },
+) => Promise<{ ok: boolean; dataUri?: string; reason?: string; mtimeMs?: number; incomplete?: boolean }>;
 
 export interface LiveOverlayConfig {
   livePreview: boolean;
@@ -66,7 +74,12 @@ export interface LiveOverlayConfig {
   activeRevId: string | null;
   bibliography: Record<string, BibEntryUI>;
   images: Record<string, string>;
+  imageVersions: Record<string, string>;
   loadImage?: ImageLoaderFn;
+  onRefreshImage?: (rawSrc: string) => void;
+  onAnnotateImage?: (rawSrc: string, focusCommentId?: string) => void;
+  onFigureCommentClick?: (commentId: string) => void;
+  onMediaLayoutChange?: () => void;
   readOnly: boolean;
 }
 
@@ -130,6 +143,7 @@ const defaultOverlay: LiveOverlayConfig = {
   activeRevId: null,
   bibliography: {},
   images: {},
+  imageVersions: {},
   readOnly: false,
 };
 
@@ -208,11 +222,18 @@ function jumpCursorToWidgetDOM(view: EditorView, el: HTMLElement) {
   }
 }
 
-// Lightweight table HTML cache keyed on markdown + bib keys + cached image keys
+// Lightweight table HTML cache keyed on markdown + bib keys + image version fingerprints
 const tableHtmlCache = new Map<string, string>();
-function renderTableCached(md: string, bibliography: Record<string, BibEntryUI>, images: Record<string, string>): string {
+function renderTableCached(
+  md: string,
+  bibliography: Record<string, BibEntryUI>,
+  images: Record<string, string>,
+  imageVersions: Record<string, string>,
+): string {
   const bibSig = Object.keys(bibliography).join(',');
-  const imgSig = Object.keys(images).join(',');
+  const imgSig = Object.keys(images)
+    .map((k) => `${k}@${imageVersions[k] || '0'}`)
+    .join(',');
   const key = `${md}||${bibSig}||${imgSig}`;
   const hit = tableHtmlCache.get(key);
   if (hit !== undefined) return hit;
@@ -527,34 +548,64 @@ class TableWidget extends WidgetType {
   }
 }
 
+interface ImageOverlayEntry {
+  id: string;
+  index: number;
+  anchor: ImageAnchorUI;
+  colorKey: ReviewerColorKey;
+  isActive: boolean;
+  isResolved: boolean;
+  author: string;
+  body: string;
+}
+
 class ImageWidget extends WidgetType {
   constructor(
     readonly alt: string,
     readonly dataSrc: string | null,
     readonly rawSrc: string,
+    readonly imageVersion: string,
     readonly widthHint: string | null,
+    readonly annotations: ImageOverlayEntry[],
     readonly loadImage?: ImageLoaderFn,
+    readonly onRefreshImage?: (rawSrc: string) => void,
+    readonly onAnnotateImage?: (rawSrc: string, focusCommentId?: string) => void,
+    readonly onCommentClick?: (commentId: string) => void,
+    readonly onMediaLayoutChange?: () => void,
   ) {
     super();
+  }
+  private getAnnotSig(): string {
+    return this.annotations
+      .map((a) => `${a.id}:${a.index}:${a.colorKey}:${a.isActive ? 1 : 0}:${a.isResolved ? 1 : 0}:${a.anchor.x}:${a.anchor.y}:${a.anchor.w}:${a.anchor.h}`)
+      .join('|');
   }
   eq(other: ImageWidget): boolean {
     return (
       other.alt === this.alt &&
       other.dataSrc === this.dataSrc &&
       other.rawSrc === this.rawSrc &&
-      other.widthHint === this.widthHint
+      other.imageVersion === this.imageVersion &&
+      other.widthHint === this.widthHint &&
+      other.getAnnotSig() === this.getAnnotSig()
     );
   }
-  private applyImgSizing(img: HTMLImageElement) {
+  private applyImgSizing(img: HTMLImageElement, view: EditorView) {
+    const notifyLayout = () => {
+      view.requestMeasure();
+      this.onMediaLayoutChange?.();
+    };
     if (this.widthHint) {
       const px = this.widthHint.match(/^(\d+(?:\.\d+)?)(?:px)?$/i);
       if (px) {
         img.style.setProperty('--img-natural-w', `${px[1]}px`);
         img.classList.add('has-natural-w');
+        img.addEventListener('load', notifyLayout, { once: true });
         return;
       }
       if (/^\d+(?:\.\d+)?%$/.test(this.widthHint)) {
         img.style.width = this.widthHint;
+        img.addEventListener('load', notifyLayout, { once: true });
         return;
       }
     }
@@ -563,23 +614,118 @@ class ImageWidget extends WidgetType {
         img.style.setProperty('--img-natural-w', `${Math.min(img.naturalWidth, 680)}px`);
         img.classList.add('has-natural-w');
       }
+      notifyLayout();
     };
     if (img.complete && img.naturalWidth > 0) setNatural();
     else img.addEventListener('load', setNatural, { once: true });
   }
+  private mountOverlays(stage: HTMLElement) {
+    const overlayHost = document.createElement('div');
+    overlayHost.className = 'mdr-fig-overlays';
+    for (const item of this.annotations) {
+      const a = item.anchor;
+      const el = document.createElement('div');
+      if (a.kind === 'point' || (a.w <= 0.001 && a.h <= 0.001)) {
+        el.className = `mdr-fig-point mdr-fig-rc-${item.colorKey}${item.isActive ? ' is-active' : ''}${item.isResolved ? ' is-resolved' : ''}`;
+        el.style.left = `${(a.x * 100).toFixed(2)}%`;
+        el.style.top = `${(a.y * 100).toFixed(2)}%`;
+        el.innerHTML = `<span class="mdr-fig-badge">${item.index}</span>`;
+      } else {
+        el.className = `mdr-fig-box mdr-fig-rc-${item.colorKey}${item.isActive ? ' is-active' : ''}${item.isResolved ? ' is-resolved' : ''}`;
+        el.style.left = `${(a.x * 100).toFixed(2)}%`;
+        el.style.top = `${(a.y * 100).toFixed(2)}%`;
+        el.style.width = `${(a.w * 100).toFixed(2)}%`;
+        el.style.height = `${(a.h * 100).toFixed(2)}%`;
+        el.innerHTML = `<span class="mdr-fig-badge">${item.index}</span>`;
+      }
+      el.dataset.commentId = item.id;
+      el.dataset.figSrc = a.src;
+      el.title = `${item.author}: ${item.body.slice(0, 120)}`;
+      el.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.ctrlKey || e.metaKey) {
+          this.onAnnotateImage?.(this.rawSrc, item.id);
+        } else {
+          this.onCommentClick?.(item.id);
+        }
+      });
+      el.addEventListener('dblclick', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onAnnotateImage?.(this.rawSrc, item.id);
+      });
+      overlayHost.appendChild(el);
+    }
+    stage.appendChild(overlayHost);
+  }
+  private mountActionBar(stage: HTMLElement, view: EditorView, fig: HTMLElement) {
+    const bar = document.createElement('div');
+    bar.className = 'mdr-fig-actions';
+
+    const refBtn = document.createElement('button');
+    refBtn.type = 'button';
+    refBtn.className = 'mdr-fig-btn';
+    refBtn.dataset.figRefresh = this.rawSrc;
+    refBtn.title = '重新从磁盘加载此图（AI 改图后刷新）';
+    refBtn.innerHTML = FIG_REFRESH_SVG;
+    refBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      refBtn.classList.add('is-spinning');
+      this.onRefreshImage?.(this.rawSrc);
+      window.setTimeout(() => refBtn.classList.remove('is-spinning'), 700);
+    });
+
+    const annBtn = document.createElement('button');
+    annBtn.type = 'button';
+    annBtn.className = 'mdr-fig-btn';
+    annBtn.dataset.figAnnotate = this.rawSrc;
+    annBtn.title = '框选标注图片 (Ctrl/⌘ + 左键)';
+    annBtn.innerHTML = `${FIG_ANNOTATE_SVG}<span>标注</span>`;
+    annBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.onAnnotateImage?.(this.rawSrc);
+    });
+
+    const srcBtn = document.createElement('button');
+    srcBtn.type = 'button';
+    srcBtn.className = 'mdr-fig-btn';
+    srcBtn.dataset.figSource = this.rawSrc;
+    srcBtn.title = '展开编辑图片 Markdown 源码';
+    srcBtn.innerHTML = FIG_SOURCE_SVG;
+    srcBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      jumpCursorToWidgetDOM(view, fig);
+    });
+
+    bar.appendChild(refBtn);
+    bar.appendChild(annBtn);
+    bar.appendChild(srcBtn);
+    stage.appendChild(bar);
+  }
   toDOM(view: EditorView): HTMLElement {
     const fig = document.createElement('figure');
     fig.className = 'mdr-figure cm-live-block cm-live-image';
-    fig.title = '点击展开编辑图片语法';
+    fig.dataset.figSrc = this.rawSrc;
+    fig.title = '点击展开源码 · Ctrl/⌘+点击打开图片框选标注';
 
     const renderImg = (src: string) => {
       fig.innerHTML = '';
+      const stage = document.createElement('div');
+      stage.className = 'mdr-fig-stage';
+      stage.dataset.figSrc = this.rawSrc;
       const img = document.createElement('img');
       img.src = src;
+      img.dataset.rawSrc = this.rawSrc;
       img.alt = this.alt;
-      this.applyImgSizing(img);
-      img.addEventListener('load', () => view.requestMeasure(), { once: true });
-      fig.appendChild(img);
+      this.applyImgSizing(img, view);
+      stage.appendChild(img);
+      this.mountOverlays(stage);
+      this.mountActionBar(stage, view, fig);
+      fig.appendChild(stage);
       if (this.alt) {
         const cap = document.createElement('figcaption');
         cap.textContent = this.alt;
@@ -597,9 +743,30 @@ class ImageWidget extends WidgetType {
           if (res.ok && res.dataUri) {
             renderImg(res.dataUri);
             view.requestMeasure();
+            this.onMediaLayoutChange?.();
           } else {
-            fig.innerHTML = `<div class="mdr-figure-placeholder mdr-figure-error">🖼 ${escapeHtml(res.reason || `图片未找到：${this.rawSrc}`)}</div>${this.alt ? `<figcaption>${escapeHtml(this.alt)}</figcaption>` : ''}`;
+            const errBox = document.createElement('div');
+            errBox.className = 'mdr-figure-placeholder mdr-figure-error';
+            errBox.textContent = `🖼 ${res.reason || `图片未找到：${this.rawSrc}`}`;
+            const retryBtn = document.createElement('button');
+            retryBtn.type = 'button';
+            retryBtn.className = 'mdr-fig-retry-btn';
+            retryBtn.textContent = '↻ 重试';
+            retryBtn.addEventListener('click', (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              this.onRefreshImage?.(this.rawSrc);
+            });
+            errBox.appendChild(retryBtn);
+            fig.innerHTML = '';
+            fig.appendChild(errBox);
+            if (this.alt) {
+              const cap = document.createElement('figcaption');
+              cap.textContent = this.alt;
+              fig.appendChild(cap);
+            }
             view.requestMeasure();
+            this.onMediaLayoutChange?.();
           }
         })
         .catch(() => {
@@ -611,7 +778,20 @@ class ImageWidget extends WidgetType {
       fig.innerHTML = `<div class="mdr-figure-placeholder">🖼 图片：${escapeHtml(this.alt || this.rawSrc)}</div>`;
     }
 
-    fig.addEventListener('click', () => jumpCursorToWidgetDOM(view, fig));
+    fig.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement;
+      if (target.closest('.mdr-fig-actions') || target.closest('.mdr-fig-box') || target.closest('.mdr-fig-point')) {
+        return;
+      }
+      // Power-user shortcut: Ctrl+Click (Windows/Linux) or Cmd+Click (macOS) directly opens Figure Annotation Lightbox!
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onAnnotateImage?.(this.rawSrc);
+        return;
+      }
+      jumpCursorToWidgetDOM(view, fig);
+    });
     return fig;
   }
   ignoreEvent(): boolean {
@@ -715,6 +895,19 @@ export function resolveCommentAnchorInMarkdown(
   comment: ReviewCommentUI,
   revisions: RevisionHunk[] = [],
 ): ResolvedCommentAnchor {
+  // Tier 0: Figure region / point comment -> anchor directly to the matching Markdown image line!
+  if (comment.imageAnchor?.src) {
+    const targetSrc = comment.imageAnchor.src;
+    const imgLineRe = /^[^\n]*(?:!\[[^\]]*\]\((?:<([^>\n]+)>|([^\n)]+?))(?:\s+["'][^"']*["'])?\)|!\[\[([^\]|\n]+?)(?:\|[^\]]*)?\]\]|<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>)[^\n]*$/gim;
+    let im: RegExpExecArray | null;
+    while ((im = imgLineRe.exec(docText)) !== null) {
+      const candidateSrc = (im[1] || im[2] || im[3] || im[4] || '').trim();
+      if (candidateSrc && imageRefsMatch(candidateSrc, targetSrc)) {
+        return { kind: 'exact', from: im.index, to: im.index + im[0].length };
+      }
+    }
+  }
+
   // Tier 1: Exact or markdown-stripped quote match
   const exact = findCommentRangeInMarkdown(docText, comment);
   if (exact) {
@@ -1157,7 +1350,7 @@ function buildDecorations(state: EditorState, revisions: RevisionHunk[]): DecoFi
             }));
             mdForRender = buildTrackChangesMarkdown(rawTable, localHunks);
           }
-          const html = renderTableCached(mdForRender, cfg.bibliography, cfg.images);
+          const html = renderTableCached(mdForRender, cfg.bibliography, cfg.images, cfg.imageVersions || {});
           addBlockReplace(blockFrom, blockTo, new TableWidget(html, tableHunks.length > 0, cfg.loadImage));
         } else {
           for (let ln = lineNum; ln <= endLineNum; ln++) {
@@ -1204,10 +1397,39 @@ function buildDecorations(state: EditorState, revisions: RevisionHunk[]): DecoFi
 
       if (parsedImg && !selectionTouches(state, line.from, line.to)) {
         const resolved = cfg.images[parsedImg.rawSrc] || (/^data:image\//i.test(parsedImg.rawSrc) ? parsedImg.rawSrc : null);
+        const imgVer = cfg.imageVersions?.[parsedImg.rawSrc] || '';
+        const figAnnotations: ImageOverlayEntry[] = [];
+        let figIdx = 0;
+        for (const rc of resolvedComments) {
+          if (rc.comment.imageAnchor?.src && imageRefsMatch(rc.comment.imageAnchor.src, parsedImg.rawSrc)) {
+            figAnnotations.push({
+              id: rc.comment.id,
+              index: ++figIdx,
+              anchor: rc.comment.imageAnchor,
+              colorKey: rc.colorKey,
+              isActive: cfg.activeCommentId === rc.comment.id,
+              isResolved: rc.comment.status === 'resolved',
+              author: rc.comment.author,
+              body: rc.comment.body,
+            });
+          }
+        }
         addBlockReplace(
           line.from,
           line.to,
-          new ImageWidget(parsedImg.alt, resolved, parsedImg.rawSrc, parsedImg.widthHint, cfg.loadImage),
+          new ImageWidget(
+            parsedImg.alt,
+            resolved,
+            parsedImg.rawSrc,
+            imgVer,
+            parsedImg.widthHint,
+            figAnnotations,
+            cfg.loadImage,
+            cfg.onRefreshImage,
+            cfg.onAnnotateImage,
+            cfg.onFigureCommentClick,
+            cfg.onMediaLayoutChange,
+          ),
         );
         lineNum++;
         continue;
