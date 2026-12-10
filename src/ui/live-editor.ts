@@ -10,8 +10,12 @@ import {
 import {
   Decoration,
   EditorView,
+  GutterMarker,
   WidgetType,
+  highlightActiveLineGutter,
   keymap,
+  lineNumbers,
+  lineNumberWidgetMarker,
   type DecorationSet,
   type ViewUpdate,
 } from '@codemirror/view';
@@ -38,6 +42,7 @@ export type ImageLoaderFn = (rawSrc: string) => Promise<{ ok: boolean; dataUri?:
 
 export interface LiveOverlayConfig {
   livePreview: boolean;
+  showLineNumbers: boolean;
   trackChanges: boolean;
   viewMode: 'all' | 'final' | 'original';
   baselineContent: string;
@@ -86,6 +91,7 @@ export interface LiveEditorCallbacks {
     anchorMap: Map<string, ResolvedCommentAnchor>,
   ) => void;
   onActiveMathChange: (math: { expr: string; displayMode: boolean } | null) => void;
+  onCursorLineChange?: (line: number, totalLines: number) => void;
   onCommentClick: (commentId: string) => void;
   onRevisionClick: (revId: string, rect: DOMRect) => void;
 }
@@ -96,6 +102,7 @@ const setSearchEffect = StateEffect.define<{ matches: Array<{ from: number; to: 
 
 const defaultOverlay: LiveOverlayConfig = {
   livePreview: true,
+  showLineNumbers: true,
   trackChanges: true,
   viewMode: 'all',
   baselineContent: '',
@@ -1705,11 +1712,58 @@ export function extractTocFromText(text: string): LiveTocHeading[] {
   return toc;
 }
 
+class WidgetLineNumberMarker extends GutterMarker {
+  constructor(readonly label: string) {
+    super();
+  }
+  eq(other: WidgetLineNumberMarker): boolean {
+    return other.label === this.label;
+  }
+  toDOM(): Node {
+    return document.createTextNode(this.label);
+  }
+}
+
+function buildLineNumbersExtension(enabled: boolean): Extension {
+  if (!enabled) return [];
+  return [
+    lineNumbers({
+      domEventHandlers: {
+        mousedown(view, line) {
+          const targetLine = view.state.doc.lineAt(line.from);
+          view.dispatch({
+            selection: { anchor: targetLine.from },
+            scrollIntoView: false,
+          });
+          view.focus();
+          return true;
+        },
+      },
+    }),
+    highlightActiveLineGutter(),
+    lineNumberWidgetMarker.of((view, widget, block) => {
+      // Keep the rendered paper title/abstract frontmatter header visually clean without a gutter number
+      if (widget instanceof FrontmatterWidget) return null;
+      if (
+        widget instanceof TableWidget ||
+        widget instanceof DisplayMathWidget ||
+        widget instanceof ImageWidget ||
+        widget instanceof HrWidget
+      ) {
+        const ln = view.state.doc.lineAt(block.from).number;
+        return new WidgetLineNumberMarker(String(ln));
+      }
+      return null;
+    }),
+  ];
+}
+
 // ==================== Public Controller Class ====================
 
 export class LivePaperEditor {
   readonly view: EditorView;
   private readonly readOnlyCompartment = new Compartment();
+  private readonly lineNumbersCompartment = new Compartment();
   private overlay: LiveOverlayConfig;
   private callbacks: LiveEditorCallbacks;
   private suppressDocChange = false;
@@ -1717,6 +1771,7 @@ export class LivePaperEditor {
   private wasComposing = false;
   private lastAnchorKey = '';
   private lastActiveMathKey = '';
+  private lastCursorLineKey = '';
   private readonly onDomClick: (e: MouseEvent) => void;
   private resizeObserver: ResizeObserver | null = null;
   private lastObservedWidth = 0;
@@ -1786,6 +1841,7 @@ export class LivePaperEditor {
     this.callbacks.onTocChange(extractTocFromText(initialContent));
     const initFv = this.view.state.field(liveDecoField);
     this.callbacks.onAnchoredCommentsChange(initFv.anchoredIds, initFv.deletedPinIds, initFv.anchorMap);
+    this.emitCursorLine(this.view.state);
   }
 
   private createEditorState(content: string, overlay: LiveOverlayConfig): EditorState {
@@ -1883,6 +1939,7 @@ export class LivePaperEditor {
       markdown({ base: markdownLanguage, extensions: [latexMathMarkdownExtension] }),
       syntaxHighlighting(academicHighlightStyle),
       EditorView.lineWrapping,
+      this.lineNumbersCompartment.of(buildLineNumbersExtension(overlay.showLineNumbers)),
       this.readOnlyCompartment.of(EditorState.readOnly.of(overlay.readOnly)),
       overlayField.init(() => overlay),
       composingField,
@@ -1962,6 +2019,11 @@ export class LivePaperEditor {
           this.lastActiveMathKey = mathKey;
           this.callbacks.onActiveMathChange(decoVal.activeMath);
         }
+
+        // Sync live cursor line number in status bar
+        if (update.selectionSet || update.docChanged) {
+          this.emitCursorLine(update.state);
+        }
       }),
     ];
 
@@ -1971,6 +2033,18 @@ export class LivePaperEditor {
       initialAnchor = fmMatch[0].length;
     }
     return EditorState.create({ doc: content, selection: { anchor: initialAnchor }, extensions });
+  }
+
+  private emitCursorLine(state: EditorState) {
+    if (!this.callbacks.onCursorLineChange) return;
+    const head = state.selection.main.head;
+    const line = state.doc.lineAt(Math.max(0, Math.min(head, state.doc.length))).number;
+    const total = state.doc.lines;
+    const key = `${line}/${total}`;
+    if (key !== this.lastCursorLineKey) {
+      this.lastCursorLineKey = key;
+      this.callbacks.onCursorLineChange(line, total);
+    }
   }
 
   private emitSelection(view: EditorView) {
@@ -2044,12 +2118,15 @@ export class LivePaperEditor {
       this.callbacks.onTocChange(extractTocFromText(content));
       const fv = this.view.state.field(liveDecoField);
       this.callbacks.onAnchoredCommentsChange(fv.anchoredIds, fv.deletedPinIds, fv.anchorMap);
+      this.lastCursorLineKey = '';
+      this.emitCursorLine(this.view.state);
       return;
     }
 
     const current = this.view.state.doc.toString();
     const effects: StateEffect<unknown>[] = [
       setOverlayEffect.of(overlay),
+      this.lineNumbersCompartment.reconfigure(buildLineNumbersExtension(overlay.showLineNumbers)),
       this.readOnlyCompartment.reconfigure(EditorState.readOnly.of(overlay.readOnly)),
     ];
 
@@ -2075,13 +2152,19 @@ export class LivePaperEditor {
   }
 
   updateOverlay(partial: Partial<LiveOverlayConfig>) {
+    const prevShowLn = this.overlay.showLineNumbers;
     this.overlay = { ...this.overlay, ...partial };
-    this.view.dispatch({
-      effects: [
-        setOverlayEffect.of(this.overlay),
-        this.readOnlyCompartment.reconfigure(EditorState.readOnly.of(this.overlay.readOnly)),
-      ],
-    });
+    const effects: StateEffect<unknown>[] = [
+      setOverlayEffect.of(this.overlay),
+      this.readOnlyCompartment.reconfigure(EditorState.readOnly.of(this.overlay.readOnly)),
+    ];
+    if (this.overlay.showLineNumbers !== prevShowLn) {
+      effects.push(this.lineNumbersCompartment.reconfigure(buildLineNumbersExtension(this.overlay.showLineNumbers)));
+    }
+    this.view.dispatch({ effects });
+    if (this.overlay.showLineNumbers !== prevShowLn) {
+      this.view.requestMeasure();
+    }
   }
 
   scrollToPos(pos: number, center = true) {

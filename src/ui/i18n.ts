@@ -34,6 +34,8 @@ export interface I18nDict {
   optSerif: string;
   optSerifOn: string;
   optSerifOff: string;
+  optLineNumbers: string;
+  lineNumBtnTitle: string;
   optMarkupTheme: string;
   optThemeRed: string;
   optThemeRedBlue: string;
@@ -128,6 +130,7 @@ export interface I18nDict {
   statusDirty: string;
   statusSynced: string;
   statusWords: (total: number, cjk: number, en: number) => string;
+  statusLine: (line: number, total: number) => string;
   statusComments: (n: number) => string;
   statusRevs: (n: number) => string;
   statusBaseline: (label: string, time: string) => string;
@@ -165,6 +168,8 @@ const ZH: I18nDict = {
   optSerif: '学术衬线字体',
   optSerifOn: '衬线',
   optSerifOff: '无衬线',
+  optLineNumbers: '显示行号',
+  lineNumBtnTitle: '显示 / 隐藏行号 (Alt+L)',
   optMarkupTheme: '修订配色',
   optThemeRed: '经典红',
   optThemeRedBlue: '红蓝对比',
@@ -265,6 +270,7 @@ const ZH: I18nDict = {
   statusDirty: '未保存',
   statusSynced: '已同步',
   statusWords: (total, cjk, en) => `${total} 字（中 ${cjk} / 英 ${en}）`,
+  statusLine: (line, total) => `第 ${line} / ${total} 行`,
   statusComments: (n) => `批注 ${n}`,
   statusRevs: (n) => `修订 ${n}`,
   statusBaseline: (label, time) => `基线：${label} · ${time}`,
@@ -302,6 +308,8 @@ const EN: I18nDict = {
   optSerif: 'Academic Serif',
   optSerifOn: 'Serif',
   optSerifOff: 'Sans',
+  optLineNumbers: 'Line Numbers',
+  lineNumBtnTitle: 'Toggle line numbers (Alt+L)',
   optMarkupTheme: 'Markup Palette',
   optThemeRed: 'Word Red',
   optThemeRedBlue: 'Red / Blue',
@@ -402,6 +410,7 @@ const EN: I18nDict = {
   statusDirty: 'Unsaved',
   statusSynced: 'Synced',
   statusWords: (total, cjk, en) => `${total} words${cjk > 0 ? ` (${cjk} CJK / ${en} EN)` : ''}`,
+  statusLine: (line, total) => `Ln ${line} / ${total}`,
   statusComments: (n) => `${n} comments`,
   statusRevs: (n) => `${n} changes`,
   statusBaseline: (label, time) => `Baseline: ${label} · ${time}`,

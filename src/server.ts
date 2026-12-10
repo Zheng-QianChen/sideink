@@ -433,6 +433,7 @@ const uiHandlers: Record<string, UiHandlerFn> = {
     const saved = saveUiPrefs({
       ...(typeof args.zoomPercent === 'number' ? { zoomPercent: args.zoomPercent } : {}),
       ...(typeof args.fontSerif === 'boolean' ? { fontSerif: args.fontSerif } : {}),
+      ...(typeof args.showLineNumbers === 'boolean' ? { showLineNumbers: args.showLineNumbers } : {}),
       ...(args.markupTheme === 'word-red' || args.markupTheme === 'red-blue' ? { markupTheme: args.markupTheme } : {}),
       ...(args.uiTheme === 'auto' || args.uiTheme === 'light' || args.uiTheme === 'dark' ? { uiTheme: args.uiTheme } : {}),
       ...(args.language === 'auto' || args.language === 'zh-CN' || args.language === 'en' ? { language: args.language } : {}),
@@ -517,7 +518,7 @@ process.on('SIGTERM', () => {
 
 const server = new McpServer({
   name: 'markreview',
-  version: '0.6.1',
+  version: '0.6.2',
 });
 
 async function buildFirstRunOnboardingHint(): Promise<{
@@ -846,6 +847,7 @@ server.registerTool(
       uiTheme: z.enum(['auto', 'light', 'dark']).optional().describe('UI light/dark appearance preference'),
       markupTheme: z.enum(['word-red', 'red-blue']).optional().describe('Track Changes color theme'),
       fontSerif: z.boolean().optional().describe('Use academic serif font'),
+      showLineNumbers: z.boolean().optional().describe('Show subtle line numbers in the left paper margin'),
       zoomPercent: z.number().min(60).max(200).optional().describe('Default page zoom (60-200)'),
       workflowFocus: z.enum(['academic', 'specs', 'general']).optional().describe('Primary writing workflow'),
       defaultExportComments: z.boolean().optional().describe('Include comments by default on export'),
@@ -863,6 +865,7 @@ server.registerTool(
         ...(args.uiTheme !== undefined ? { uiTheme: args.uiTheme } : {}),
         ...(args.markupTheme !== undefined ? { markupTheme: args.markupTheme } : {}),
         ...(args.fontSerif !== undefined ? { fontSerif: args.fontSerif } : {}),
+        ...(args.showLineNumbers !== undefined ? { showLineNumbers: args.showLineNumbers } : {}),
         ...(args.zoomPercent !== undefined ? { zoomPercent: args.zoomPercent } : {}),
         ...(args.workflowFocus !== undefined ? { workflowFocus: args.workflowFocus } : {}),
         ...(args.defaultExportComments !== undefined ? { defaultExportComments: args.defaultExportComments } : {}),
@@ -878,7 +881,7 @@ server.registerTool(
     const pyEnv = args.checkEnvironment !== false ? await detectPythonDocxEnv(Boolean(args.checkEnvironment)) : null;
     const summary = [
       `MarkReview preferences updated (onboarded: ${saved.onboarding.completed}).`,
-      `- language: ${saved.uiPrefs.language}, appearance: ${saved.uiPrefs.uiTheme}, markup: ${saved.uiPrefs.markupTheme}, serif: ${saved.uiPrefs.fontSerif}, zoom: ${saved.uiPrefs.zoomPercent}%`,
+      `- language: ${saved.uiPrefs.language}, appearance: ${saved.uiPrefs.uiTheme}, markup: ${saved.uiPrefs.markupTheme}, serif: ${saved.uiPrefs.fontSerif}, lineNumbers: ${saved.uiPrefs.showLineNumbers}, zoom: ${saved.uiPrefs.zoomPercent}%`,
       `- export defaults: comments=${saved.uiPrefs.defaultExportComments}, trackChanges=${saved.uiPrefs.defaultExportTrackChanges}, latexStyle=${saved.uiPrefs.latexCommentStyle}`,
       `- aiResolveAfterEdit: ${saved.uiPrefs.aiResolveAfterEdit}`,
       ...(pyEnv
@@ -1066,9 +1069,10 @@ registerInternalUiTool('review_load_image', 'Load Local Paper Image On Demand', 
   imageSrc: z.string(),
   workspaceRoot: z.string().optional(),
 });
-registerInternalUiTool('review_save_prefs', 'Save UI Preferences', 'App-only: persists paper zoom level, font, language, and Track Changes color preferences.', {
+registerInternalUiTool('review_save_prefs', 'Save UI Preferences', 'App-only: persists paper zoom level, font, line numbers, language, and Track Changes color preferences.', {
   zoomPercent: z.number().min(60).max(200).optional(),
   fontSerif: z.boolean().optional(),
+  showLineNumbers: z.boolean().optional(),
   markupTheme: z.enum(['word-red', 'red-blue']).optional(),
   uiTheme: z.enum(['auto', 'light', 'dark']).optional(),
   language: z.enum(['auto', 'zh-CN', 'en']).optional(),

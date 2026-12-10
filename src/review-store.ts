@@ -70,6 +70,7 @@ export type WorkflowFocus = 'academic' | 'specs' | 'general';
 export interface UiPrefs {
   zoomPercent: number;
   fontSerif: boolean;
+  showLineNumbers: boolean;
   markupTheme: 'word-red' | 'red-blue';
   uiTheme: UiTheme;
   language: UiLanguage;
@@ -245,6 +246,7 @@ function getGlobalStatePath(): string {
 const DEFAULT_UI_PREFS: UiPrefs = {
   zoomPercent: 100,
   fontSerif: true,
+  showLineNumbers: true,
   markupTheme: 'word-red',
   uiTheme: 'auto',
   language: 'auto',
@@ -268,6 +270,7 @@ function sanitizeUiPrefs(raw: unknown): UiPrefs {
   return {
     zoomPercent: z,
     fontSerif: typeof obj.fontSerif === 'boolean' ? obj.fontSerif : true,
+    showLineNumbers: typeof obj.showLineNumbers === 'boolean' ? obj.showLineNumbers : true,
     markupTheme: obj.markupTheme === 'red-blue' ? 'red-blue' : 'word-red',
     uiTheme,
     language,

@@ -497,6 +497,15 @@ html, body {
   padding: calc(40px * var(--paper-scale)) calc(50px * var(--paper-scale)) calc(68px * var(--paper-scale));
   position: relative;
 }
+.paper-sheet.show-line-numbers {
+  padding-left: calc(64px * var(--paper-scale));
+}
+@media (max-width: 620px) {
+  .paper-sheet.show-line-numbers {
+    padding-left: calc(48px * var(--paper-scale));
+    padding-right: calc(24px * var(--paper-scale));
+  }
+}
 .paper-sheet.cm-paper-sheet { min-height: 300px; }
 .paper-sheet.font-serif .paper-body,
 .paper-sheet.font-serif .paper-header,
@@ -529,8 +538,58 @@ html, body {
 #liveEditorHost { width: 100%; min-width: 0; }
 .cm-editor { outline: none !important; background: transparent; color: var(--text-main); width: 100%; max-width: 100%; min-width: 0; }
 .cm-editor.cm-focused { outline: none !important; }
-.cm-editor .cm-scroller { overflow: visible !important; font-family: inherit; width: 100%; max-width: 100%; min-width: 0; }
-.cm-editor .cm-content { font-family: var(--font-ui); font-size: calc(15.2px * var(--paper-scale)); line-height: 1.92; caret-color: var(--accent) !important; padding: 0; width: 100%; max-width: 100%; min-width: 0; flex: 1 1 100% !important; box-sizing: border-box; }
+.cm-editor .cm-scroller { display: flex !important; align-items: flex-start !important; overflow: visible !important; font-family: inherit; width: 100%; max-width: 100%; min-width: 0; }
+.cm-editor .cm-content { font-family: var(--font-ui); font-size: calc(15.2px * var(--paper-scale)); line-height: 1.92; caret-color: var(--accent) !important; padding: 0; flex: 1 1 0% !important; width: auto; max-width: 100%; min-width: 0; box-sizing: border-box; }
+
+/* Editorial Margin Line Numbers (CodeMirror 6 Live & Source Modes) */
+.cm-editor .cm-gutters {
+  background: transparent !important;
+  border-right: 1px solid var(--border-subtle) !important;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: calc(11px * var(--paper-scale));
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  flex: 0 0 auto;
+  margin-left: calc(-48px * var(--paper-scale));
+  margin-right: calc(14px * var(--paper-scale));
+  padding-right: calc(6px * var(--paper-scale));
+  min-width: calc(34px * var(--paper-scale));
+  box-sizing: border-box;
+}
+.cm-editor .cm-gutter.cm-lineNumbers {
+  min-width: calc(28px * var(--paper-scale));
+}
+.cm-editor .cm-lineNumbers .cm-gutterElement {
+  padding: calc(1.5px * var(--paper-scale)) calc(3px * var(--paper-scale)) 0 0 !important;
+  min-width: calc(26px * var(--paper-scale));
+  text-align: right;
+  line-height: calc(29.2px * var(--paper-scale));
+  opacity: 0.68;
+  cursor: pointer;
+  transition: color 0.1s ease, opacity 0.1s ease;
+}
+.cm-editor .cm-lineNumbers .cm-gutterElement:hover {
+  color: var(--text-muted);
+  opacity: 1;
+}
+.cm-editor .cm-lineNumbers .cm-gutterElement.cm-activeLineGutter {
+  background: transparent !important;
+  color: var(--accent);
+  font-weight: 600;
+  opacity: 1;
+}
+.paper-sheet.mode-source .cm-editor .cm-lineNumbers .cm-gutterElement {
+  line-height: calc(23.2px * var(--paper-scale));
+}
+@media (max-width: 620px) {
+  .cm-editor .cm-gutters {
+    margin-left: calc(-38px * var(--paper-scale));
+    margin-right: calc(10px * var(--paper-scale));
+    min-width: calc(28px * var(--paper-scale));
+    padding-right: calc(4px * var(--paper-scale));
+  }
+}
 /* CM6 heightMap invariant: direct children of .cm-content MUST have 0 vertical margin and block widgets MUST establish a BFC (flow-root),
    otherwise getBoundingClientRect().height omits vertical margins and posAtCoords drifts downward! */
 .cm-editor .cm-content > * { margin-top: 0 !important; margin-bottom: 0 !important; }
@@ -602,6 +661,66 @@ html, body {
   border-radius: 2px;
   background: var(--rev-bar-color);
   opacity: 0.85;
+}
+.paper-sheet.show-line-numbers .cm-editor .cm-line.cm-has-revision::before,
+.paper-sheet.show-line-numbers .mdr-has-revision::before {
+  left: calc(-9px * var(--paper-scale));
+}
+
+/* Pure Review (Read Mode) Exact Source Line Numbers (CSS pseudo-elements -> zero text/selection pollution!) */
+.paper-scroll .paper-sheet.show-line-numbers .paper-body {
+  position: relative;
+}
+.paper-scroll .paper-sheet.show-line-numbers .paper-body::before {
+  content: '';
+  position: absolute;
+  left: calc(-14px * var(--paper-scale));
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--border-subtle);
+  pointer-events: none;
+}
+.paper-scroll .paper-sheet.show-line-numbers .paper-body [data-src-line] {
+  position: relative;
+}
+.paper-scroll .paper-sheet.show-line-numbers .paper-body .mdr-block-line {
+  position: relative;
+}
+.paper-scroll .paper-sheet.show-line-numbers .paper-body [data-src-line]::after {
+  content: attr(data-src-line);
+  position: absolute;
+  left: calc(-48px * var(--paper-scale));
+  top: 0;
+  width: calc(28px * var(--paper-scale));
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: calc(11px * var(--paper-scale));
+  font-weight: 400;
+  font-style: normal;
+  line-height: calc(28.8px * var(--paper-scale));
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+  opacity: 0.68;
+  pointer-events: none;
+  user-select: none;
+}
+.paper-scroll .paper-sheet.show-line-numbers .paper-body li[data-src-line]::after {
+  left: calc(-70px * var(--paper-scale));
+}
+.paper-scroll .paper-sheet.show-line-numbers .paper-body blockquote[data-src-line]::after {
+  left: calc(-51px * var(--paper-scale));
+  top: calc(9px * var(--paper-scale));
+}
+.paper-scroll .paper-sheet.show-line-numbers .paper-body h1[data-src-line]::after {
+  line-height: calc(30px * var(--paper-scale));
+  top: 0;
+}
+.paper-scroll .paper-sheet.show-line-numbers .paper-body h2[data-src-line]::after,
+.paper-scroll .paper-sheet.show-line-numbers .paper-body h3[data-src-line]::after,
+.paper-scroll .paper-sheet.show-line-numbers .paper-body h4[data-src-line]::after {
+  line-height: calc(25px * var(--paper-scale));
+  top: 0;
 }
 
 /* ==================== Academic Paper Typography ==================== */

@@ -46,6 +46,7 @@ interface HistoryItemUI {
 interface UiPrefsUI {
   zoomPercent: number;
   fontSerif: boolean;
+  showLineNumbers?: boolean;
   markupTheme: 'word-red' | 'red-blue';
   uiTheme?: 'auto' | 'light' | 'dark';
   language?: LangPref;
@@ -127,7 +128,7 @@ const isStandaloneBrowserMode = Boolean(bridgeConfig);
 const app = isStandaloneBrowserMode
   ? null
   : new App(
-      { name: 'MarkReview', version: '0.6.1' },
+      { name: 'MarkReview', version: '0.6.2' },
       { availableDisplayModes: ['inline', 'fullscreen'] },
       { autoResize: false },
     );
@@ -149,6 +150,9 @@ const state = {
   rightTab: 'all' as RightTab,
   showResolved: false,
   fontSerif: true,
+  showLineNumbers: true,
+  cursorLine: 1,
+  totalLines: 1,
   tocOpen: false,
   reviewOpen: window.innerWidth >= 920,
   activeCommentId: null as string | null,
@@ -259,6 +263,7 @@ function applyStaticI18n() {
   setTxt('langOptLabel', d.optLang);
   setTxt('uiThemeOptLabel', d.optUiTheme);
   setTxt('fontOptLabel', d.optSerif);
+  setTxt('lineNumbersOptLabel', d.optLineNumbers);
   setTxt('markupOptLabel', d.optMarkupTheme);
   setTxt('autoSaveOptLabel', d.optAutoSave);
   setTxt('refreshOptLabel', d.optRefresh);
@@ -321,6 +326,8 @@ function applyStaticI18n() {
   if (repInp) repInp.placeholder = d.replacePlaceholder;
   const findBtn = document.getElementById('openFindBtn');
   if (findBtn) findBtn.title = d.findBtnTitle;
+  const lnBtn = document.getElementById('toggleLineNumbersBtn');
+  if (lnBtn) lnBtn.title = d.lineNumBtnTitle;
   const syncBtn = document.getElementById('marginSyncToggleBtn');
   if (syncBtn) syncBtn.title = d.marginSyncTitle;
   const caseBtn = document.getElementById('findCaseBtn');
@@ -337,6 +344,7 @@ function scheduleSaveUiPrefs() {
     callTool('review_save_prefs', {
       zoomPercent: state.zoomPercent,
       fontSerif: state.fontSerif,
+      showLineNumbers: state.showLineNumbers,
       markupTheme: state.markupTheme,
       uiTheme: state.uiTheme,
       language: state.languagePref,
@@ -554,6 +562,7 @@ function buildOverlayConfig(): LiveOverlayConfig {
   const hadPriorRevisions = Boolean(doc?.baseline && doc.content !== undefined && doc.baseline.content !== doc.content);
   return {
     livePreview: state.editorMode === 'live',
+    showLineNumbers: state.showLineNumbers,
     trackChanges: state.trackChanges,
     viewMode: state.viewMode,
     baselineContent: doc?.baseline?.content ?? '',
@@ -663,6 +672,11 @@ function ensureLiveEditorMounted() {
     onActiveMathChange: (math) => {
       renderActiveMathDock(math);
     },
+    onCursorLineChange: (line, total) => {
+      state.cursorLine = line;
+      state.totalLines = total;
+      renderStatusBar();
+    },
     onCommentClick: (commentId) => {
       state.activeCommentId = commentId;
       state.activeRevId = null;
@@ -724,6 +738,9 @@ function applyFullDocumentPayload(payload: DocumentPayload, isFileSwitch: boolea
   if (!state.prefsLoaded && payload.uiPrefs) {
     state.prefsLoaded = true;
     state.fontSerif = payload.uiPrefs.fontSerif;
+    if (typeof payload.uiPrefs.showLineNumbers === 'boolean') {
+      state.showLineNumbers = payload.uiPrefs.showLineNumbers;
+    }
     state.markupTheme = payload.uiPrefs.markupTheme;
     if (payload.uiPrefs.uiTheme) {
       state.uiTheme = payload.uiPrefs.uiTheme;
@@ -942,6 +959,8 @@ function renderHeaderState() {
     state.uiTheme === 'light' ? d.optUiThemeLight : state.uiTheme === 'dark' ? d.optUiThemeDark : d.optUiThemeAuto;
   $('markupColorTag').textContent = state.markupTheme === 'word-red' ? d.optThemeRed : d.optThemeRedBlue;
   $('fontStateTag').textContent = state.fontSerif ? d.optSerifOn : d.optSerifOff;
+  $('lineNumbersTag').textContent = state.showLineNumbers ? d.optOn : d.optOff;
+  $('toggleLineNumbersBtn').classList.toggle('active', state.showLineNumbers);
   $('autoSaveTag').textContent = state.autoSave ? d.optOn : d.optOff;
   document.documentElement.setAttribute('data-markup-theme', state.markupTheme);
 
@@ -1187,6 +1206,7 @@ function syncCenterView(options?: { resetHistory?: boolean; preserveSelection?: 
     liveScroll.style.display = 'block';
     paperScroll.style.display = 'none';
     liveSheet.classList.toggle('font-serif', state.fontSerif);
+    liveSheet.classList.toggle('show-line-numbers', state.showLineNumbers);
     liveSheet.classList.toggle('mode-source', state.editorMode === 'source');
     if (state.editorMode !== 'live') renderActiveMathDock(null);
 
@@ -1237,7 +1257,7 @@ function renderPureReviewPaper() {
   }
 
   scrollEl.innerHTML = `
-    <article class="paper-sheet ${state.fontSerif ? 'font-serif' : ''}" id="paperSheet">
+    <article class="paper-sheet ${state.fontSerif ? 'font-serif' : ''} ${state.showLineNumbers ? 'show-line-numbers' : ''}" id="paperSheet">
       ${headerHtml}
       <div class="paper-body" id="paperBody">${html}</div>
     </article>
@@ -2029,7 +2049,11 @@ function renderStatusBar() {
   const revCount = getEffectiveRevisions().length;
   const saveLabel = state.saving ? d.statusSaving : state.dirty ? d.statusDirty : d.statusSynced;
   dot.className = `status-dot ${state.saving ? 'saving' : state.dirty ? 'dirty' : 'synced'}`;
-  $('statusLeft').textContent = `${saveLabel} · ${d.statusWords(counts.total, counts.cjk, counts.words)} · ${d.statusComments(openComments)} · ${d.statusRevs(revCount)}`;
+  const linePart =
+    state.editorMode !== 'review' && state.totalLines > 0
+      ? ` · ${d.statusLine(state.cursorLine, state.totalLines)}`
+      : '';
+  $('statusLeft').textContent = `${saveLabel}${linePart} · ${d.statusWords(counts.total, counts.cjk, counts.words)} · ${d.statusComments(openComments)} · ${d.statusRevs(revCount)}`;
   $('statusRight').textContent = doc.baseline ? d.statusBaseline(doc.baseline.label, formatTime(doc.baseline.updatedAt)) : '';
 }
 
@@ -2871,6 +2895,9 @@ function wireEvents() {
     } else if (mod && e.shiftKey && e.key.toLowerCase() === 'o') {
       e.preventDefault();
       $('toggleTocBtn').click();
+    } else if (e.altKey && !mod && e.key.toLowerCase() === 'l') {
+      e.preventDefault();
+      $('toggleLineNumbersBtn').click();
     } else if (e.key === 'Escape' && state.findOpen) {
       closeFindBar();
     }
@@ -2941,6 +2968,22 @@ function wireEvents() {
     scheduleSaveUiPrefs();
     window.requestAnimationFrame(() => liveEditor?.requestMeasure());
   });
+
+  const toggleLineNumbers = () => {
+    state.showLineNumbers = !state.showLineNumbers;
+    renderHeaderState();
+    $('livePaperSheet').classList.toggle('show-line-numbers', state.showLineNumbers);
+    const sheet = document.getElementById('paperSheet');
+    if (sheet) sheet.classList.toggle('show-line-numbers', state.showLineNumbers);
+    liveEditor?.updateOverlay(buildOverlayConfig());
+    scheduleSaveUiPrefs();
+    window.requestAnimationFrame(() => {
+      liveEditor?.requestMeasure();
+      scheduleMarginSyncAndConnectors(true);
+    });
+  };
+  $('toggleLineNumbersBtn').addEventListener('click', toggleLineNumbers);
+  $('lineNumbersToggleBtn').addEventListener('click', toggleLineNumbers);
 
   // Clicking empty white margin below the editor on the paper sheet focuses the end of the paper (like Word/Obsidian)
   $('livePaperSheet').addEventListener('mousedown', (e) => {

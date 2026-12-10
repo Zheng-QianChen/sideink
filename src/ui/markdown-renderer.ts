@@ -231,7 +231,10 @@ export function renderAcademicMarkdown(
   bibliography: Record<string, BibEntryUI>,
   images: Record<string, string>,
 ): { html: string; toc: TocHeading[] } {
-  const body = stripFrontmatter(rawMd);
+  const fmMatch = rawMd.match(/^---\n([\s\S]*?)\n---\n?/);
+  const hasFm = Boolean(fmMatch && /^[A-Za-z0-9_-]+\s*:/m.test(fmMatch[1]));
+  const body = hasFm ? rawMd.slice(fmMatch![0].length) : rawMd;
+  const startLine = hasFm ? 1 + (fmMatch![0].match(/\n/g)?.length ?? 0) : 1;
 
   // 1. Stash fenced code blocks FIRST (supports 3+ backticks/tildes with matching length) so code samples are never mangled!
   const codePlaceholders: string[] = [];
@@ -280,7 +283,8 @@ export function renderAcademicMarkdown(
   });
 
   const mathPlaceholders: string[] = [];
-  const stashMath = (expr: string, displayMode: boolean): string => {
+  const mathExtraLines: number[] = [];
+  const stashMath = (expr: string, displayMode: boolean, rawMatch?: string): string => {
     const idx = mathPlaceholders.length;
     let rendered = '';
     try {
@@ -297,20 +301,21 @@ export function renderAcademicMarkdown(
       ? `<div class="mdr-math-display">${rendered}</div>`
       : `<span class="mdr-math-inline">${rendered}</span>`;
     mathPlaceholders.push(wrapper);
+    mathExtraLines.push(rawMatch ? (rawMatch.match(/\n/g)?.length ?? 0) : 0);
     return `@@MDRMATH_${idx}@@`;
   };
 
-  text = text.replace(/\$\$([\s\S]+?)\$\$/g, (_, expr) => stashMath(expr, true));
-  text = text.replace(/\\\[([\s\S]+?)\\\]/g, (_, expr) => stashMath(expr, true));
+  text = text.replace(/\$\$([\s\S]+?)\$\$/g, (full, expr) => stashMath(expr, true, full));
+  text = text.replace(/\\\[([\s\S]+?)\\\]/g, (full, expr) => stashMath(expr, true, full));
   text = text.replace(
     /\\begin\{(equation\*?|align\*?|gather\*?|multline\*?|eqnarray\*?)\}([\s\S]+?)\\end\{\1\}/g,
-    (full) => stashMath(full, true),
+    (full) => stashMath(full, true, full),
   );
-  text = text.replace(/\\\(([^\n]+?)\\\)/g, (_, expr) => stashMath(expr, false));
+  text = text.replace(/\\\(([^\n]+?)\\\)/g, (full, expr) => stashMath(expr, false, full));
   // Inline math $...$ (avoid currency like $500万 or $50-$100)
   text = text.replace(/(?<!\\)\$(?!\s)([^\n$]+?)(?<!\s)\$(?!\d)/g, (full, expr) => {
     if (/^\d+(?:[.,]\d+)?$/.test(expr.trim())) return full;
-    return stashMath(expr, false);
+    return stashMath(expr, false, full);
   });
 
   const citePlaceholders: string[] = [];
@@ -348,12 +353,44 @@ export function renderAcademicMarkdown(
   const renderer = new marked.Renderer();
   let headingCounter = 0;
 
-  renderer.heading = function ({ tokens, depth }) {
-    const rendered = this.parser.parseInline(tokens);
+  const lineAttr = (tok: unknown): string => {
+    const ln = (tok as { _srcLine?: number } | null)?._srcLine;
+    return typeof ln === 'number' && ln > 0 ? ` data-src-line="${ln}"` : '';
+  };
+
+  renderer.heading = function (tok) {
+    const rendered = this.parser.parseInline(tok.tokens);
     const plain = rendered.replace(/<[^>]+>/g, '').replace(/@@MDR\w+_\d+@@/g, '').trim();
     const id = `sec-${++headingCounter}`;
-    toc.push({ id, level: depth, text: plain });
-    return `<h${depth} id="${id}" class="mdr-heading">${rendered}</h${depth}>\n`;
+    toc.push({ id, level: tok.depth, text: plain });
+    return `<h${tok.depth} id="${id}" class="mdr-heading"${lineAttr(tok)}>${rendered}</h${tok.depth}>\n`;
+  };
+
+  renderer.paragraph = function (tok) {
+    return `<p${lineAttr(tok)}>${this.parser.parseInline(tok.tokens)}</p>\n`;
+  };
+
+  renderer.blockquote = function (tok) {
+    const bodyHtml = this.parser.parse(tok.tokens);
+    return `<blockquote${lineAttr(tok)}>\n${bodyHtml}</blockquote>\n`;
+  };
+
+  renderer.code = function (tok) {
+    const base = marked.Renderer.prototype.code.call(this, tok);
+    const attr = lineAttr(tok);
+    return attr ? `<div class="mdr-block-line"${attr}>${base}</div>\n` : base;
+  };
+
+  renderer.table = function (tok) {
+    const base = marked.Renderer.prototype.table.call(this, tok);
+    const attr = lineAttr(tok);
+    return `<div class="mdr-block-line"${attr}><div class="mdr-table-scroll">${base}</div></div>\n`;
+  };
+
+  renderer.listitem = function (item) {
+    const base = marked.Renderer.prototype.listitem.call(this, item);
+    const attr = lineAttr(item);
+    return attr ? base.replace(/^<li\b/, `<li${attr}`) : base;
   };
 
   renderer.image = function ({ href, title, text: alt }) {
@@ -369,16 +406,47 @@ export function renderAcademicMarkdown(
     return `<figure class="mdr-figure"><img src="${escapeHtml(resolved)}" alt="${escapeHtml(alt || '')}" ${title ? `title="${escapeHtml(title)}"` : ''} />${alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''}</figure>`;
   };
 
-  let html = marked.parse(text, {
+  // Compute exact 1-based Markdown source line numbers for each top-level block and list item
+  const countSourceLines = (raw: string): number => {
+    let n = 0;
+    for (let i = 0; i < raw.length; i++) if (raw.charCodeAt(i) === 10) n++;
+    raw.replace(/@@MDRMATH_(\d+)@@/g, (_, idx) => {
+      n += mathExtraLines[Number(idx)] || 0;
+      return '';
+    });
+    return n;
+  };
+
+  const tokens = marked.lexer(text, { gfm: true, breaks: false });
+  let curLine = startLine;
+  for (const tok of tokens) {
+    const raw = (tok as { raw?: string }).raw || '';
+    if (tok.type === 'space') {
+      curLine += countSourceLines(raw);
+      continue;
+    }
+    const leadNl = raw.match(/^\n+/)?.[0].length ?? 0;
+    (tok as unknown as { _srcLine?: number })._srcLine = curLine + leadNl;
+    if (tok.type === 'list' && Array.isArray((tok as { items?: Array<{ raw?: string }> }).items)) {
+      let itemLine = curLine + leadNl;
+      for (const item of (tok as { items: Array<{ raw?: string; _srcLine?: number }> }).items) {
+        item._srcLine = itemLine;
+        itemLine += countSourceLines(item.raw || '');
+      }
+    }
+    curLine += countSourceLines(raw);
+  }
+
+  let html = marked.parser(tokens, {
     gfm: true,
     breaks: false,
     renderer,
-  }) as string;
+  });
 
   html = html.replace(/@@MDRMATH_(\d+)@@/g, (_, idx) => mathPlaceholders[Number(idx)] ?? '');
   html = html.replace(/@@MDRCITE_(\d+)@@/g, (_, idx) => citePlaceholders[Number(idx)] ?? '');
-  // Contain wide academic tables in a horizontal scroller so they never expand .cm-content past .paper-sheet margins!
-  html = html.replace(/<table\b[\s\S]*?<\/table>/gi, (tbl) => `<div class="mdr-table-scroll">${tbl}</div>`);
+  // Contain any raw HTML <table> not produced by renderer.table in a horizontal scroller
+  html = html.replace(/(?<!<div class="mdr-table-scroll">)<table\b[\s\S]*?<\/table>/gi, (tbl) => `<div class="mdr-table-scroll">${tbl}</div>`);
 
   if (usedFootnotes.length > 0 && footnoteDefs.size > 0) {
     const items = usedFootnotes
