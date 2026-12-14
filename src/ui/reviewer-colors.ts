@@ -42,7 +42,7 @@ export const CATEGORY_TO_COLOR_KEY: Record<string, ReviewerColorKey> = {
 export const AI_DEFAULT_COLOR: ReviewerColorKey = 'teal';
 
 const AI_AUTHOR_RE =
-  /^(?:ai(?:\b|[\s_-]*(?:审稿|助手|评论|编辑|评审|reviewer|assistant|agent|editor))|claude\b|gpt\b|gemini\b|codex\b|cursor\b|antigravity\b|deepseek\b|copilot\b|assistant\b)/i;
+  /^(?:ai(?:\b|[\s_-]*(?:审稿|助手|评论|编辑|评审|reviewer|commenter|assistant|agent|editor))|claude\b|gpt\b|gemini\b|codex\b|cursor\b|antigravity\b|deepseek\b|copilot\b|assistant\b)/i;
 
 export function isAiReviewerName(author: string | undefined | null): boolean {
   const s = (author || '').trim();
@@ -52,7 +52,7 @@ export function isAiReviewerName(author: string | undefined | null): boolean {
 export function getCanonicalAiAuthorName(customName: string | undefined | null, lang: 'zh-CN' | 'en'): string {
   const s = (customName || '').trim();
   if (s) return s;
-  return lang === 'en' ? 'AI Reviewer' : 'AI 审稿人';
+  return lang === 'en' ? 'AI Commenter' : 'AI 审稿人';
 }
 
 export function isValidReviewerColorKey(v: unknown): v is ReviewerColorKey {

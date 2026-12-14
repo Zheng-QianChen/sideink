@@ -46,9 +46,77 @@ import {
 } from './review-store.js';
 import { detectPythonDocxEnv, exportPaperToDocx, exportPaperToLatex } from './export.js';
 import { LocalBrowserBridge, type BridgeToolResult } from './browser-bridge.js';
+import { createDemoWorkspace } from './demo-workspace.js';
+import {
+  MarkReviewProtocolStore,
+  computeRevisionsV3,
+  detectDocumentFormat,
+  extractSectionHeadingAtLine,
+  sha256Text,
+  type SidecarDirName,
+} from '../packages/core/src/index.js';
+
+function detectProtocolV2Store(
+  absFilePath: string,
+  workspaceRoot?: string,
+  createForTex = false,
+): MarkReviewProtocolStore | null {
+  const rootsToCheck: string[] = [];
+  if (workspaceRoot && fs.existsSync(workspaceRoot)) {
+    rootsToCheck.push(path.resolve(workspaceRoot));
+  }
+  let cur = path.dirname(path.resolve(absFilePath));
+  for (let depth = 0; depth < 6; depth++) {
+    if (!rootsToCheck.includes(cur)) rootsToCheck.push(cur);
+    if (fs.existsSync(path.join(cur, '.git'))) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  for (const r of rootsToCheck) {
+    for (const dirName of ['.markreview', '_markreview'] as SidecarDirName[]) {
+      if (fs.existsSync(path.join(r, dirName, 'project.json')) || fs.existsSync(path.join(r, dirName, 'threads'))) {
+        return new MarkReviewProtocolStore(r, dirName);
+      }
+    }
+  }
+  if (createForTex && detectDocumentFormat(absFilePath) === 'latex') {
+    const baseRoot = workspaceRoot && fs.existsSync(workspaceRoot) ? path.resolve(workspaceRoot) : path.dirname(absFilePath);
+    const store = new MarkReviewProtocolStore(baseRoot, '.markreview');
+    store.ensureInitialized('latex');
+    return store;
+  }
+  return null;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const SERVER_VERSION = '0.8.0';
+
+function printCliHelp(): void {
+  console.log(`MarkReview v${SERVER_VERSION} — Word-style plain-text reviewer & Track Changes for Human <-> AI co-editing
+
+Usage:
+  markreview --demo                 Launch a zero-config interactive demo paper in your browser
+  markreview <file.md>              Open a Markdown manuscript in the local standalone reviewer
+  markreview --serve [file.md]      Start local standalone reviewer server (use --no-open to skip browser)
+  markreview --stdio                Start MCP server over stdio (default when stdin is piped by an MCP host)
+
+Options:
+  --demo                            Generate a sample academic paper with Track Changes, comments & figure box
+  --serve [file.md]                 Run local browser UI server without requiring an MCP host
+  --stdio                           Force MCP stdio server mode even in an interactive terminal
+  --mode <auto|mcp-app|browser>     Select MCP UI host transport mode (default: auto)
+  --data-dir <path>                 Custom directory for global preferences & history state
+  --no-open                         Do not auto-open browser in --serve / --demo / browser mode
+  -v, --version                     Print version and exit
+  -h, --help                        Show this help message
+
+MCP Host Examples:
+  Claude Code:  claude mcp add markreview -- npx -y markreview
+  Codex / IDE:  command = "npx", args = ["-y", "markreview"]
+`);
+}
 
 type RunMode = 'auto' | 'mcp-app' | 'browser';
 let cliMode: RunMode = (process.env.MD_REVIEW_MODE as RunMode) || 'auto';
@@ -56,10 +124,23 @@ if (!['auto', 'mcp-app', 'browser'].includes(cliMode)) cliMode = 'auto';
 let cliNoOpen = process.env.MD_REVIEW_NO_OPEN === '1';
 let cliServeMode = false;
 let cliServeFile: string | undefined;
+let cliDemoMode = false;
+let cliForceStdio = false;
 
 for (let i = 2; i < process.argv.length; i++) {
   const arg = process.argv[i];
-  if (arg === '--data-dir' && process.argv[i + 1]) {
+  if (arg === '--help' || arg === '-h') {
+    printCliHelp();
+    process.exit(0);
+  } else if (arg === '--version' || arg === '-v') {
+    console.log(SERVER_VERSION);
+    process.exit(0);
+  } else if (arg === '--demo') {
+    cliDemoMode = true;
+    cliServeMode = true;
+  } else if (arg === '--stdio') {
+    cliForceStdio = true;
+  } else if (arg === '--data-dir' && process.argv[i + 1]) {
     setDataDir(process.argv[++i]);
   } else if (arg.startsWith('--data-dir=')) {
     setDataDir(arg.slice('--data-dir='.length));
@@ -74,9 +155,13 @@ for (let i = 2; i < process.argv.length; i++) {
   } else if (arg === '--serve') {
     cliServeMode = true;
     const next = process.argv[i + 1];
-    if (next && !next.startsWith('--')) {
+    if (next && !next.startsWith('-')) {
       cliServeFile = process.argv[++i];
     }
+  } else if (!arg.startsWith('-') && !cliServeFile) {
+    // Positional file path: `npx markreview ./paper.md` launches standalone reviewer immediately!
+    cliServeMode = true;
+    cliServeFile = arg;
   }
 }
 
@@ -557,7 +642,7 @@ process.on('SIGTERM', () => {
 
 const server = new McpServer({
   name: 'markreview',
-  version: '0.7.0',
+  version: SERVER_VERSION,
 });
 
 async function buildFirstRunOnboardingHint(): Promise<{
@@ -775,6 +860,57 @@ server.registerTool(
   },
   async ({ filePath, status = 'open', limit = 50 }) => {
     const { absPath, content } = readMarkdownFile(filePath);
+    const v2Store = detectProtocolV2Store(absPath, undefined, true);
+    if (v2Store) {
+      const format = detectDocumentFormat(absPath);
+      const bl = v2Store.loadOrInitBaseline(absPath, content);
+      const revisions = computeRevisionsV3(bl.baselineContent, content, { format, softWrap: format === 'latex' });
+      const allThreads = v2Store.listThreads(absPath);
+      const filteredAll = allThreads.filter((c) => status === 'all' || c.status === status);
+      const capped = filteredAll.slice(0, Math.max(1, Math.min(limit, 100)));
+      const pendingProposals = v2Store.listProposals(absPath, 'pending');
+      const lines: string[] = [
+        `File: ${absPath}`,
+        `Protocol: .markreview/ v2 (${v2Store.storeRoot})`,
+        `Pending Track Changes: ${revisions.length} hunk(s) since baseline "${bl.label}" (${bl.updatedAt})`,
+        `Pending Edit Proposals: ${pendingProposals.length}`,
+        `Comments (${status}): showing ${capped.length} of ${filteredAll.length} (${allThreads.length} total)`,
+        '',
+      ];
+      for (const c of capped) {
+        lines.push(`- [${c.id}] (${c.category} | ${c.status}) @ ${c.sectionPath || 'body'} (line ${c.lineHint || '?'})`);
+        if (c.anchor.kind === 'figure') {
+          const a = c.anchor;
+          const pct =
+            a.shape === 'point'
+              ? `point(${(a.x * 100).toFixed(1)}%, ${(a.y * 100).toFixed(1)}%)`
+              : `rect(x=${(a.x * 100).toFixed(1)}%, y=${(a.y * 100).toFixed(1)}%, w=${(a.w * 100).toFixed(1)}%, h=${(a.h * 100).toFixed(1)}%)`;
+          lines.push(`  Figure anchor: "${a.src}" | ${pct}${a.stale ? ' [STALE: figure updated on disk]' : ''}`);
+          if (a.annotatedSnapshotRelPath) {
+            const snapAbs = path.resolve(v2Store.workspaceRoot, a.annotatedSnapshotRelPath);
+            if (fs.existsSync(snapAbs)) lines.push(`  Annotated snapshot: ${snapAbs}`);
+          }
+        } else {
+          lines.push(`  Quote: "${c.quote.slice(0, 200)}"`);
+        }
+        lines.push(`  ${c.author}: ${c.body.slice(0, 600)}`);
+        for (const r of c.replies) {
+          lines.push(`    -> ${r.author}: ${r.body.slice(0, 400)}`);
+        }
+      }
+      return {
+        content: [{ type: 'text', text: lines.join('\n') }],
+        structuredContent: {
+          filePath: absPath,
+          protocolVersion: 2,
+          pendingChangesCount: revisions.length,
+          pendingProposalsCount: pendingProposals.length,
+          totalMatched: filteredAll.length,
+          returnedCount: capped.length,
+        },
+      };
+    }
+
     const sidecar = loadOrInitSidecar(absPath, content);
     const revisions = computeRevisions(sidecar.baseline.content, content);
     const filteredAll = sidecar.comments.filter((c) => status === 'all' || c.status === status);
@@ -845,6 +981,19 @@ server.registerTool(
     },
   },
   async ({ filePath, label }) => {
+    const { absPath, content } = readMarkdownFile(filePath);
+    const v2Store = detectProtocolV2Store(absPath, undefined, true);
+    if (v2Store) {
+      const bl = v2Store.setBaseline(absPath, content, label || 'Baseline before AI revision');
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Saved Protocol v2 Track Changes baseline for "${path.basename(absPath)}" (${bl.label} at ${bl.updatedAt}).`,
+          },
+        ],
+      };
+    }
     const sidecar = saveBaselineSnapshot(filePath, label || 'AI 修改前基线');
     return {
       content: [
@@ -862,7 +1011,7 @@ function resolveDefaultAiAuthor(): string {
   if (prefs.aiAuthorName && prefs.aiAuthorName.trim()) {
     return prefs.aiAuthorName.trim();
   }
-  return prefs.language === 'en' ? 'AI Reviewer' : 'AI 审稿人';
+  return prefs.language === 'en' ? 'AI Commenter' : 'AI 审稿人';
 }
 
 function locateQuoteContextInMarkdown(
@@ -933,7 +1082,7 @@ server.registerTool(
   {
     title: 'Add AI Review Comment',
     description:
-      'Add a clean sidecar review comment anchored to a text quote OR a figure region (via optional imageAnchor) in the Markdown file under the dedicated AI Reviewer role (without modifying the source .md file). Automatically computes prefix/suffix/heading/line context.',
+      'Add a clean sidecar review comment anchored to a text quote OR a figure region (via optional imageAnchor) in the Markdown file under the dedicated AI Commenter role (without modifying the source .md file). Automatically computes prefix/suffix/heading/line context.',
     inputSchema: {
       filePath: z.string().describe('Absolute path to the Markdown file'),
       quote: z.string().optional().describe('Exact text excerpt in the Markdown file to anchor this comment on (optional when imageAnchor is provided)'),
@@ -945,7 +1094,7 @@ server.registerTool(
       author: z
         .string()
         .optional()
-        .describe('Reviewer name (defaults to the dedicated AI reviewer role, e.g. "AI 审稿人" / "AI Reviewer")'),
+        .describe('Reviewer name (defaults to the dedicated AI role, e.g. "AI 审稿人" / "AI Commenter")'),
       prefix: z.string().optional().describe('Optional preceding text context (auto-detected if omitted)'),
       suffix: z.string().optional().describe('Optional following text context (auto-detected if omitted)'),
       headingContext: z.string().optional().describe('Optional section heading (auto-detected if omitted)'),
@@ -965,6 +1114,63 @@ server.registerTool(
   },
   async ({ filePath, quote, body, category = 'revision', author, prefix, suffix, headingContext, lineHint, imageAnchor }) => {
     const { absPath, content } = readMarkdownFile(filePath);
+    const v2Store = detectProtocolV2Store(absPath, undefined, true);
+    if (v2Store) {
+      const cleanAnchor = sanitizeImageAnchor(imageAnchor);
+      const searchNeedle = (quote || '').trim() || (cleanAnchor ? cleanAnchor.src : '');
+      const autoCtx = locateQuoteContextInMarkdown(content, searchNeedle, lineHint);
+      const resolvedAuthor = (author || '').trim() || resolveDefaultAiAuthor();
+      const format = detectDocumentFormat(absPath);
+      const finalLine = typeof lineHint === 'number' && lineHint > 0 ? lineHint : autoCtx.lineHint;
+      const finalSection =
+        typeof headingContext === 'string' && headingContext
+          ? headingContext
+          : autoCtx.headingContext || extractSectionHeadingAtLine(content, finalLine, format);
+      const thr = v2Store.createThread(absPath, {
+        anchor: cleanAnchor
+          ? {
+              kind: 'figure',
+              src: cleanAnchor.src,
+              shape: cleanAnchor.kind,
+              x: cleanAnchor.x,
+              y: cleanAnchor.y,
+              w: cleanAnchor.w,
+              h: cleanAnchor.h,
+            }
+          : {
+              kind: 'text',
+              quote: (quote || '').trim(),
+              prefix: typeof prefix === 'string' && prefix ? prefix : autoCtx.prefix,
+              suffix: typeof suffix === 'string' && suffix ? suffix : autoCtx.suffix,
+              sectionPath: finalSection,
+              lineHint: finalLine,
+            },
+        quote: (quote || '').trim() || (cleanAnchor ? `[Fig] ${path.basename(cleanAnchor.src)}` : ''),
+        sectionPath: finalSection,
+        lineHint: finalLine,
+        body: body.trim(),
+        author: resolvedAuthor,
+        category: sanitizeCategory(category),
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Added Protocol v2 review thread [${thr.id}] as "${resolvedAuthor}" at ${thr.sectionPath || 'body'} (line ${thr.lineHint}).`,
+          },
+        ],
+        structuredContent: {
+          filePath: absPath,
+          protocolVersion: 2,
+          commentId: thr.id,
+          author: resolvedAuthor,
+          lineHint: thr.lineHint,
+          headingContext: thr.sectionPath,
+          totalCommentsCount: v2Store.listThreads(absPath).length,
+        },
+      };
+    }
+
     const sidecar = loadOrInitSidecar(absPath, content);
     const cleanAnchor = sanitizeImageAnchor(imageAnchor);
     const searchNeedle = (quote || '').trim() || (cleanAnchor ? cleanAnchor.src : '');
@@ -1025,12 +1231,33 @@ server.registerTool(
       author: z
         .string()
         .optional()
-        .describe('Author name (defaults to the dedicated AI reviewer role, e.g. "AI 审稿人" / "AI Reviewer")'),
+        .describe('Author name (defaults to the dedicated AI role, e.g. "AI 审稿人" / "AI Commenter")'),
       resolve: z.boolean().optional().describe('Whether to mark the comment resolved (default: false)'),
     },
   },
   async ({ filePath, commentId, body, author, resolve = false }) => {
     const { absPath, content } = readMarkdownFile(filePath);
+    const v2Store = detectProtocolV2Store(absPath, undefined, true);
+    if (v2Store) {
+      const existing = v2Store.getThread(absPath, commentId);
+      if (!existing) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `Thread ID not found in .markreview/: ${commentId}` }],
+        };
+      }
+      const resolvedAuthor = (author || '').trim() || resolveDefaultAiAuthor();
+      v2Store.replyToThread(absPath, commentId, { author: resolvedAuthor, body: body.trim(), resolve });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Replied to Protocol v2 thread ${commentId} as "${resolvedAuthor}"${resolve ? ' and marked resolved' : ''}.`,
+          },
+        ],
+      };
+    }
+
     const sidecar = loadOrInitSidecar(absPath, content);
     const target = sidecar.comments.find((c) => c.id === commentId);
     if (!target) {
@@ -1057,6 +1284,54 @@ server.registerTool(
 );
 
 server.registerTool(
+  'propose_edit',
+  {
+    title: 'Propose Non-Destructive Edit (Option C)',
+    description:
+      'Optional non-destructive edit proposal for Markdown or LaTeX manuscripts: stores a structured proposed change in .markreview/proposals/ without modifying the source file until the author accepts it in VS Code, Obsidian, or MarkReview.',
+    inputSchema: {
+      filePath: z.string().describe('Absolute path to the .md or .tex manuscript file'),
+      oldText: z.string().describe('Exact original text excerpt to replace (can be empty for pure insertion)'),
+      newText: z.string().describe('Proposed replacement text'),
+      rationale: z.string().describe('Concise explanation of why this edit improves the manuscript'),
+      lineHint: z.number().optional().describe('Optional 1-based line number'),
+      author: z.string().optional().describe('Author name (defaults to AI Commenter)'),
+      workspaceRoot: z.string().optional().describe('Optional workspace root containing .markreview/'),
+    },
+  },
+  async ({ filePath, oldText, newText, rationale, lineHint, author, workspaceRoot }) => {
+    const { absPath, content } = readMarkdownFile(filePath);
+    const resolvedRoot = workspaceRoot && fs.existsSync(workspaceRoot) ? path.resolve(workspaceRoot) : path.dirname(absPath);
+    const store = detectProtocolV2Store(absPath, resolvedRoot, false) || new MarkReviewProtocolStore(resolvedRoot, '.markreview');
+    store.ensureInitialized(detectDocumentFormat(absPath));
+    const resolvedAuthor = (author || '').trim() || resolveDefaultAiAuthor();
+    const autoLoc = oldText ? locateQuoteContextInMarkdown(content, oldText, lineHint) : { lineHint: lineHint || 1 };
+    const proposal = store.createProposal(absPath, {
+      baseSha256: sha256Text(content),
+      oldText,
+      newText,
+      lineHint: typeof lineHint === 'number' && lineHint > 0 ? lineHint : autoLoc.lineHint,
+      rationale,
+      author: resolvedAuthor,
+    });
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Created non-destructive edit proposal [${proposal.id}] for "${path.basename(absPath)}" at line ${proposal.lineHint} (source file untouched).`,
+        },
+      ],
+      structuredContent: {
+        filePath: absPath,
+        proposalId: proposal.id,
+        lineHint: proposal.lineHint,
+        status: proposal.status,
+      },
+    };
+  },
+);
+
+server.registerTool(
   'configure_md_review',
   {
     title: 'Configure MarkReview Preferences & Onboarding',
@@ -1071,7 +1346,7 @@ server.registerTool(
       commentColorMode: z.enum(['author', 'category']).optional().describe('Color comments by reviewer (Word-style) or by category'),
       reviewerColors: z.record(z.string(), z.string()).optional().describe('Custom color key per reviewer name'),
       currentAuthor: z.string().optional().describe('Default reviewer name for human comments and replies'),
-      aiAuthorName: z.string().optional().describe('Dedicated AI reviewer display name (default: "AI 审稿人" / "AI Reviewer")'),
+      aiAuthorName: z.string().optional().describe('Dedicated AI role display name (default: "AI 审稿人" / "AI Commenter")'),
       aiReviewerColor: z
         .enum(['blue', 'amber', 'purple', 'emerald', 'rose', 'orange', 'teal', 'indigo'])
         .optional()
@@ -1370,6 +1645,22 @@ server.server.oninitialized = () => {
 };
 
 async function main() {
+  if (cliDemoMode) {
+    const demo = createDemoWorkspace();
+    const res = await browserBridge.openOrNotify(
+      {
+        filePath: demo.filePath,
+        workspaceRoot: demo.workspaceRoot,
+        viewMode: 'all',
+      },
+      { autoOpenBrowser: !cliNoOpen },
+    );
+    console.log(`[markreview] Interactive demo running at: ${res.url}`);
+    console.log(`[markreview] Sample paper: ${demo.filePath}`);
+    console.log('[markreview] Press Ctrl+C to stop.');
+    return;
+  }
+
   if (cliServeMode) {
     const resolved = resolveDefaultFileAndRoot(cliServeFile, process.cwd());
     const res = await browserBridge.openOrNotify(
@@ -1380,11 +1671,22 @@ async function main() {
       },
       { autoOpenBrowser: !cliNoOpen },
     );
-    console.log(`[md-review] Standalone reviewer running at: ${res.url}`);
+    console.log(`[markreview] Standalone reviewer running at: ${res.url}`);
     if (resolved.filePath) {
-      console.log(`[md-review] Target file: ${resolved.filePath}`);
+      console.log(`[markreview] Target file: ${resolved.filePath}`);
     }
     return;
+  }
+
+  // Prevent bare interactive CLI runs (`npx markreview`) from silently hanging on stdio!
+  if (process.stdin.isTTY && !cliForceStdio) {
+    console.log(`MarkReview v${SERVER_VERSION} — Interactive terminal detected (MCP stdio server expects a piped host).\n`);
+    console.log('Quick start:');
+    console.log('  npx -y markreview --demo           Try an interactive sample paper right now');
+    console.log('  npx -y markreview ./paper.md       Open a local Markdown file in your browser');
+    console.log('  npx -y markreview --help           See all CLI & MCP host setup commands');
+    console.log('  npx -y markreview --stdio          Force MCP stdio mode manually');
+    process.exit(0);
   }
 
   const transport = new StdioServerTransport();

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Zheng-QianChen/markreview",
+  "description": "Word-style plain-text Markdown & LaTeX reviewer with live Track Changes, zero-pollution margin comments, visual figure box annotations, and annotated Word (.docx) / LaTeX (.tex) export for AI co-editing.",
+  "repository": {
+    "url": "https://github.com/Zheng-QianChen/markreview",
+    "source": "github"
+  },
+  "version": "0.8.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "markreview",
+      "version": "0.8.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

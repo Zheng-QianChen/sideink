@@ -22,8 +22,12 @@ function copyDirClean(relDir) {
   const src = path.join(repoRoot, relDir);
   const dst = path.join(targetDir, relDir);
   if (!fs.existsSync(src)) return;
-  fs.rmSync(dst, { recursive: true, force: true });
-  fs.cpSync(src, dst, { recursive: true });
+  try {
+    fs.rmSync(dst, { recursive: true, force: true });
+  } catch {
+    // Fallback when host IDE holds a directory watcher handle on Windows (EBUSY)
+  }
+  fs.cpSync(src, dst, { recursive: true, force: true });
 }
 
 for (const dir of ['dist', 'src', 'scripts', 'skills', 'assets']) {

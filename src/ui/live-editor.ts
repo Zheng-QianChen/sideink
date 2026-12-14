@@ -51,6 +51,16 @@ export interface LiveTocHeading extends TocHeading {
   pos: number;
 }
 
+let activeEditorLang: 'zh-CN' | 'en' = 'zh-CN';
+
+export function setLiveEditorLanguage(lang: 'zh-CN' | 'en'): void {
+  activeEditorLang = lang;
+}
+
+function lt(zh: string, en: string): string {
+  return activeEditorLang === 'en' ? en : zh;
+}
+
 export type ImageLoaderFn = (
   rawSrc: string,
   options?: { force?: boolean },
@@ -266,7 +276,7 @@ class DeletedTextWidget extends WidgetType {
     const del = document.createElement('del');
     del.className = `tc-del cm-tc-del-widget${this.active ? ' is-active' : ''}`;
     del.dataset.revId = this.revId;
-    del.title = 'Word 修订删除项（点击接受或拒绝）';
+    del.title = lt('Word 修订删除项（点击接受或拒绝）', 'Deleted text (click to accept or reject)');
     del.innerHTML = renderDeletedSnippetHtml(this.text, this.bibliography);
     return del;
   }
@@ -303,7 +313,7 @@ class InlineMathWidget extends WidgetType {
       (this.commentClass ? ` ${this.commentClass}` : '');
     if (this.insertedRevId) span.dataset.revId = this.insertedRevId;
     if (this.commentId) span.dataset.commentId = this.commentId;
-    span.title = '点击展开编辑 LaTeX 公式';
+    span.title = lt('点击展开编辑 LaTeX 公式', 'Click to edit LaTeX math');
     span.innerHTML = renderInlineKatexSafe(this.expr, false);
     return span;
   }
@@ -342,7 +352,7 @@ class DisplayMathWidget extends WidgetType {
     const curDiv = document.createElement('div');
     curDiv.className = `mdr-math-display${this.revId ? ' tc-ins' : ''}${this.activeRev ? ' is-active' : ''}`;
     if (this.revId) curDiv.dataset.revId = this.revId;
-    curDiv.title = '点击展开编辑公式源码（Alt+点击处理修订）';
+    curDiv.title = lt('点击展开编辑公式源码（Alt+点击处理修订）', 'Click to edit equation source (Alt+Click to review change)');
     curDiv.innerHTML = renderInlineKatexSafe(this.expr, true);
     wrap.appendChild(curDiv);
 
@@ -471,11 +481,11 @@ class FrontmatterWidget extends WidgetType {
 
     const wrap = document.createElement('div');
     wrap.className = 'cm-live-block cm-live-frontmatter-wrap';
-    wrap.title = '点击展开编辑 YAML 论文头信息';
+    wrap.title = lt('点击展开编辑 YAML 论文头信息', 'Click to edit YAML frontmatter');
     const header = document.createElement('header');
     header.className = 'paper-header cm-live-frontmatter';
     header.innerHTML = `
-      ${fm.title ? `<h1 class="paper-title">${escapeHtml(fm.title)}</h1>` : '<div class="paper-meta">YAML Frontmatter（点击展开编辑）</div>'}
+      ${fm.title ? `<h1 class="paper-title">${escapeHtml(fm.title)}</h1>` : `<div class="paper-meta">${lt('YAML Frontmatter（点击展开编辑）', 'YAML Frontmatter (click to edit)')}</div>`}
       ${fm.author || fm.date ? `<div class="paper-meta">${escapeHtml([fm.author, fm.date].filter(Boolean).join(' · '))}</div>` : ''}
       ${fm.abstract ? `<div class="paper-abstract"><strong>Abstract.</strong> ${escapeHtml(fm.abstract)}</div>` : ''}
       ${fm.keywords ? `<div class="paper-keywords"><strong>Keywords:</strong> ${escapeHtml(fm.keywords)}</div>` : ''}
@@ -503,7 +513,7 @@ class TableWidget extends WidgetType {
   toDOM(view: EditorView): HTMLElement {
     const wrap = document.createElement('div');
     wrap.className = `cm-live-block cm-live-table paper-body${this.hasRevision ? ' mdr-has-revision' : ''}`;
-    wrap.innerHTML = `<button type="button" class="cm-table-edit-btn" title="展开编辑表格 Markdown 源码">✎ 编辑表格</button>${this.renderedHtml}`;
+    wrap.innerHTML = `<button type="button" class="cm-table-edit-btn" title="${lt('展开编辑表格 Markdown 源码', 'Edit Markdown table source')}">✎ ${lt('编辑表格', 'Edit Table')}</button>${this.renderedHtml}`;
     if (this.loadImage) {
       const imgs = Array.from(wrap.querySelectorAll<HTMLImageElement>('img[data-pending-src]'));
       for (const img of imgs) {
@@ -523,7 +533,7 @@ class TableWidget extends WidgetType {
               view.requestMeasure();
             } else if (ph) {
               ph.classList.add('mdr-figure-error');
-              ph.textContent = `🖼 ${res.reason || `图片未找到：${rawSrc}`}`;
+              ph.textContent = `🖼 ${res.reason || lt(`图片未找到：${rawSrc}`, `Image not found: ${rawSrc}`)}`;
               view.requestMeasure();
             }
           })
@@ -667,7 +677,7 @@ class ImageWidget extends WidgetType {
     refBtn.type = 'button';
     refBtn.className = 'mdr-fig-btn';
     refBtn.dataset.figRefresh = this.rawSrc;
-    refBtn.title = '重新从磁盘加载此图（AI 改图后刷新）';
+    refBtn.title = lt('重新从磁盘加载此图（AI 改图后刷新）', 'Reload figure from disk (refresh after AI edits)');
     refBtn.innerHTML = FIG_REFRESH_SVG;
     refBtn.addEventListener('click', (e) => {
       e.preventDefault();
@@ -681,8 +691,8 @@ class ImageWidget extends WidgetType {
     annBtn.type = 'button';
     annBtn.className = 'mdr-fig-btn';
     annBtn.dataset.figAnnotate = this.rawSrc;
-    annBtn.title = '框选标注图片 (Ctrl/⌘ + 左键)';
-    annBtn.innerHTML = `${FIG_ANNOTATE_SVG}<span>标注</span>`;
+    annBtn.title = lt('框选标注图片 (Ctrl/⌘ + 左键)', 'Annotate figure region (Ctrl/⌘ + Click)');
+    annBtn.innerHTML = `${FIG_ANNOTATE_SVG}<span>${lt('标注', 'Annotate')}</span>`;
     annBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -693,7 +703,7 @@ class ImageWidget extends WidgetType {
     srcBtn.type = 'button';
     srcBtn.className = 'mdr-fig-btn';
     srcBtn.dataset.figSource = this.rawSrc;
-    srcBtn.title = '展开编辑图片 Markdown 源码';
+    srcBtn.title = lt('展开编辑图片 Markdown 源码', 'Edit Markdown image source');
     srcBtn.innerHTML = FIG_SOURCE_SVG;
     srcBtn.addEventListener('click', (e) => {
       e.preventDefault();
@@ -710,7 +720,7 @@ class ImageWidget extends WidgetType {
     const fig = document.createElement('figure');
     fig.className = 'mdr-figure cm-live-block cm-live-image';
     fig.dataset.figSrc = this.rawSrc;
-    fig.title = '点击展开源码 · Ctrl/⌘+点击打开图片框选标注';
+    fig.title = lt('点击展开源码 · Ctrl/⌘+点击打开图片框选标注', 'Click to edit source · Ctrl/⌘+Click to annotate figure');
 
     const renderImg = (src: string) => {
       fig.innerHTML = '';
@@ -736,7 +746,7 @@ class ImageWidget extends WidgetType {
     if (this.dataSrc) {
       renderImg(this.dataSrc);
     } else if (this.loadImage) {
-      fig.innerHTML = `<div class="mdr-figure-placeholder">⏳ 正在加载图片：${escapeHtml(this.alt || this.rawSrc)}</div>${this.alt ? `<figcaption>${escapeHtml(this.alt)}</figcaption>` : ''}`;
+      fig.innerHTML = `<div class="mdr-figure-placeholder">⏳ ${lt('正在加载图片：', 'Loading figure: ')}${escapeHtml(this.alt || this.rawSrc)}</div>${this.alt ? `<figcaption>${escapeHtml(this.alt)}</figcaption>` : ''}`;
       this.loadImage(this.rawSrc)
         .then((res) => {
           if (!fig.isConnected) return;
@@ -747,11 +757,11 @@ class ImageWidget extends WidgetType {
           } else {
             const errBox = document.createElement('div');
             errBox.className = 'mdr-figure-placeholder mdr-figure-error';
-            errBox.textContent = `🖼 ${res.reason || `图片未找到：${this.rawSrc}`}`;
+            errBox.textContent = `🖼 ${res.reason || lt(`图片未找到：${this.rawSrc}`, `Image not found: ${this.rawSrc}`)}`;
             const retryBtn = document.createElement('button');
             retryBtn.type = 'button';
             retryBtn.className = 'mdr-fig-retry-btn';
-            retryBtn.textContent = '↻ 重试';
+            retryBtn.textContent = lt('↻ 重试', '↻ Retry');
             retryBtn.addEventListener('click', (e) => {
               e.preventDefault();
               e.stopPropagation();
@@ -771,11 +781,11 @@ class ImageWidget extends WidgetType {
         })
         .catch(() => {
           if (!fig.isConnected) return;
-          fig.innerHTML = `<div class="mdr-figure-placeholder mdr-figure-error">🖼 图片加载失败：${escapeHtml(this.rawSrc)}</div>`;
+          fig.innerHTML = `<div class="mdr-figure-placeholder mdr-figure-error">🖼 ${lt('图片加载失败：', 'Failed to load figure: ')}${escapeHtml(this.rawSrc)}</div>`;
           view.requestMeasure();
         });
     } else {
-      fig.innerHTML = `<div class="mdr-figure-placeholder">🖼 图片：${escapeHtml(this.alt || this.rawSrc)}</div>`;
+      fig.innerHTML = `<div class="mdr-figure-placeholder">🖼 ${lt('图片：', 'Figure: ')}${escapeHtml(this.alt || this.rawSrc)}</div>`;
     }
 
     fig.addEventListener('click', (e) => {
@@ -880,7 +890,10 @@ class DeletedAnchorPinWidget extends WidgetType {
     const span = document.createElement('span');
     span.className = `mdr-del-pin mdr-del-rc-${this.colorKey}${this.isActive ? ' is-active' : ''}`;
     span.dataset.commentId = this.commentId;
-    span.title = `原批注文字已删除：“${(this.quote || '').slice(0, 80)}”`;
+    span.title = lt(
+      `原批注文字已删除：“${(this.quote || '').slice(0, 80)}”`,
+      `Quoted text deleted: "${(this.quote || '').slice(0, 80)}"`,
+    );
     span.innerHTML =
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/></svg>';
     return span;
@@ -2551,7 +2564,7 @@ export class LivePaperEditor {
       return;
     }
 
-    const placeholder = marker === '**' ? '加粗文本' : '斜体文本';
+    const placeholder = marker === '**' ? lt('加粗文本', 'bold text') : lt('斜体文本', 'italic text');
     const body = selected || placeholder;
     this.view.dispatch({
       changes: { from: sel.from, to: sel.to, insert: `${marker}${body}${marker}` },
@@ -2578,12 +2591,12 @@ export class LivePaperEditor {
 
     switch (kind) {
       case 'h2':
-        insert = `\n## ${selected || '二级标题'}\n`;
+        insert = `\n## ${selected || lt('二级标题', 'Section Heading')}\n`;
         anchorOff = 4;
         headOff = insert.length - 1;
         break;
       case 'h3':
-        insert = `\n### ${selected || '三级标题'}\n`;
+        insert = `\n### ${selected || lt('三级标题', 'Subsection Heading')}\n`;
         anchorOff = 5;
         headOff = insert.length - 1;
         break;
@@ -2605,7 +2618,10 @@ export class LivePaperEditor {
         break;
       }
       case 'table':
-        insert = `\n| 方法 | 指标 A | 指标 B |\n| --- | --- | --- |\n| Baseline | 0.00 | 0.00 |\n| Ours | 0.00 | 0.00 |\n`;
+        insert = lt(
+          `\n| 方法 | 指标 A | 指标 B |\n| --- | --- | --- |\n| Baseline | 0.00 | 0.00 |\n| Ours | 0.00 | 0.00 |\n`,
+          `\n| Method | Metric A | Metric B |\n| --- | ---: | ---: |\n| Baseline | 0.00 | 0.00 |\n| Ours | 0.00 | 0.00 |\n`,
+        );
         anchorOff = 1;
         headOff = insert.length - 1;
         break;
@@ -2619,7 +2635,7 @@ export class LivePaperEditor {
         }
         const nextNum = maxNum + 1;
         const ref = `[^${nextNum}]`;
-        const def = `${docText.endsWith('\n') ? '\n' : '\n\n'}[^${nextNum}]: 注释说明内容\n`;
+        const def = `${docText.endsWith('\n') ? '\n' : '\n\n'}[^${nextNum}]: ${lt('注释说明内容', 'Footnote text')}\n`;
         this.view.dispatch({
           changes: [
             { from: sel.from, to: sel.to, insert: ref },

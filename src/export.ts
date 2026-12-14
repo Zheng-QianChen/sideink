@@ -152,7 +152,10 @@ export async function detectPythonDocxEnv(forceRefresh = false): Promise<PythonD
 
   cachedPythonEnv = {
     available: false,
-    installHint: process.platform === 'win32' ? 'py -3.11 -m pip install python-docx' : 'python3 -m pip install python-docx',
+    installHint:
+      process.platform === 'win32'
+        ? 'py -3 -m pip install --user python-docx'
+        : 'uv pip install python-docx  (or python3 -m venv ~/.markreview-venv && ~/.markreview-venv/bin/pip install python-docx)',
   };
   return cachedPythonEnv;
 }
@@ -772,7 +775,12 @@ export function exportPaperToLatex(
       const figMatched = activeComments.filter((c) => {
         if (attachedIds.has(c.id) || !c.imageAnchor?.src) return false;
         const cNorm = normRef(c.imageAnchor.src);
-        return cNorm === figNorm || (Boolean(figBase) && path.basename(cNorm) === figBase);
+        if (cNorm === figNorm) return true;
+        // Only fall back to basename when at least one side is a bare filename (e.g. Obsidian ![[fig.png]])
+        if (!figNorm.includes('/') || !cNorm.includes('/')) {
+          return Boolean(figBase && path.basename(cNorm) === figBase);
+        }
+        return false;
       });
       const figCommentLines: string[] = [];
       if (figMatched.length > 0) {

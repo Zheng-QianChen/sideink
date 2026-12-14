@@ -426,19 +426,32 @@ def _is_within_roots(candidate: str, roots: List[str]) -> bool:
     return False
 
 
-def resolve_safe_docx_image(raw_src: str, md_dir: str, ws_dir: str) -> Optional[str]:
+def strip_track_sentinels_to_final(text: str) -> str:
+    """Strip PUA Track Changes sentinels from code/display-math blocks, keeping final accepted text cleanly."""
+    if "\uE010" not in text and "\uE012" not in text:
+        return text
+    out = re.sub(r"\uE010DEL\uE011[\s\S]*?\uE012", "", text)
+    out = re.sub(r"\uE010INS\uE011([\s\S]*?)\uE012", r"\1", out)
+    return out.replace("\uE010", "").replace("\uE011", "").replace("\uE012", "")
+
+
+def resolve_safe_docx_image_checked(raw_src: str, md_dir: str, ws_dir: str) -> Tuple[Optional[str], Optional[str]]:
+    """Returns (abs_path, warning_reason). Never silently drops .svg/.webp figures!"""
     cleaned = raw_src.strip().strip("<>").strip("\"'").split("#")[0].split("?")[0].strip()
     if not cleaned or re.match(r"^(https?:|data:|blob:|\\\\|//)", cleaned, re.IGNORECASE):
-        return None
+        return None, None
     decoded = unquote(cleaned)
     if re.match(r"^file:///", decoded, re.IGNORECASE):
         decoded = re.sub(r"^file:///", "", decoded, flags=re.IGNORECASE)
     elif re.match(r"^file://", decoded, re.IGNORECASE):
-        return None
+        return None, None
     if re.match(r"^(\\\\|//)", decoded):
-        return None
+        return None, None
 
-    allowed_roots = [md_dir, ws_dir]
+    allowed_roots = [md_dir]
+    if ws_dir and os.path.isdir(ws_dir):
+        allowed_roots.append(ws_dir)
+
     candidates = []
     if os.path.isabs(decoded):
         candidates.append(os.path.normpath(decoded))
@@ -452,11 +465,30 @@ def resolve_safe_docx_image(raw_src: str, md_dir: str, ws_dir: str) -> Optional[
                 candidates.append(os.path.normpath(os.path.join(ws_dir, sub, decoded)))
 
     valid_exts = (".png", ".jpg", ".jpeg", ".bmp", ".gif")
+    unsupported_exts = (".svg", ".webp", ".pdf", ".eps")
     for cand in candidates:
-        if os.path.isfile(cand) and os.path.splitext(cand)[1].lower() in valid_exts:
-            if _is_within_roots(cand, allowed_roots):
-                return cand
-    return None
+        if os.path.isfile(cand) and _is_within_roots(cand, allowed_roots):
+            ext = os.path.splitext(cand)[1].lower()
+            if ext in valid_exts:
+                return cand, None
+            if ext in unsupported_exts:
+                return None, f"{ext} format is not supported by python-docx (convert to PNG/JPG to embed)"
+    return None, None
+
+
+def image_refs_match_safe(a: str, b: str) -> bool:
+    na = norm_img_ref(a)
+    nb = norm_img_ref(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    # Only fall back to basename when at least one side is a bare filename (e.g. Obsidian ![[fig.png]])
+    if "/" not in na or "/" not in nb:
+        ba = os.path.basename(na)
+        bb = os.path.basename(nb)
+        return bool(ba and ba == bb)
+    return False
 
 
 def export_docx(payload: Dict) -> Dict:
@@ -572,7 +604,7 @@ def export_docx(payload: Dict) -> Dict:
             i += 1
             cp = doc.add_paragraph()
             cp.paragraph_format.left_indent = Inches(0.25)
-            cr = cp.add_run("\n".join(code_lines))
+            cr = cp.add_run(strip_track_sentinels_to_final("\n".join(code_lines)))
             apply_run_font(cr, font_size=9.5, code=True)
             continue
 
@@ -625,7 +657,7 @@ def export_docx(payload: Dict) -> Dict:
                 i += 1
             mp = doc.add_paragraph()
             mp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            mr = mp.add_run(" ".join(m.strip() for m in math_lines))
+            mr = mp.add_run(strip_track_sentinels_to_final(" ".join(m.strip() for m in math_lines)))
             apply_run_font(mr, font_size=10.5, italic=True, color=RGBColor(0x1E, 0x3A, 0x8A))
             continue
 
@@ -707,7 +739,7 @@ def export_docx(payload: Dict) -> Dict:
                     fig_alt = alt_m.group(1) if alt_m else ""
 
         if fig_src:
-            img_abs = resolve_safe_docx_image(fig_src, md_dir, ws_dir)
+            img_abs, img_warn = resolve_safe_docx_image_checked(fig_src, md_dir, ws_dir)
             anchor_run = None
             if img_abs:
                 ip = doc.add_paragraph()
@@ -715,6 +747,12 @@ def export_docx(payload: Dict) -> Dict:
                 ir = ip.add_run()
                 ir.add_picture(img_abs, width=Inches(5.2))
                 anchor_run = ir
+            elif img_warn:
+                wp = doc.add_paragraph()
+                wp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                wr = wp.add_run(f"[Figure not embedded: {fig_src} — {img_warn}]")
+                apply_run_font(wr, font_size=9.5, italic=True, color=RGBColor(0xB4, 0x53, 0x09))
+                anchor_run = wr
             if fig_alt:
                 cap = doc.add_paragraph()
                 cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -723,16 +761,13 @@ def export_docx(payload: Dict) -> Dict:
                 anchor_run = cr
             # Attach any figure-region review comments matching this image src directly to the caption or image run!
             if anchor_run is not None and hasattr(doc, "add_comment"):
-                fig_norm = norm_img_ref(fig_src)
-                fig_base = os.path.basename(fig_norm)
                 for c in active_comments:
                     if c["id"] in attached_ids:
                         continue
                     ia = c.get("imageAnchor")
                     if not isinstance(ia, dict) or not ia.get("src"):
                         continue
-                    c_norm = norm_img_ref(ia["src"])
-                    if c_norm == fig_norm or (fig_base and os.path.basename(c_norm) == fig_base):
+                    if image_refs_match_safe(ia["src"], fig_src):
                         author = c.get("author") or "Reviewer"
                         initials = "".join(w[0].upper() for w in author.split()[:2]) or "R"
                         doc.add_comment([anchor_run], text=format_comment_body(c), author=author, initials=initials)

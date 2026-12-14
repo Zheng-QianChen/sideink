@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>面向 AI 智能体的 Word 风格学术 Markdown 实时审阅与修订器</strong><br/>
-  Antigravity · Cursor · ZCode · DSH（DeepSeek Harness）· Codex
+  Claude Code · Claude Desktop · Cursor · VS Code · Antigravity · ZCode · Codex · DSH
 </p>
 
 <p align="center">
@@ -58,9 +58,37 @@
 
 ---
 
-## 快速接入（全 5 端通用）
+## 5 秒极速体验（零配置）
 
-### 1. Cursor（`~/.cursor/mcp.json`）
+```bash
+npx -y markreview --demo           # 立即在浏览器打开带修订、批注与图片框选的示例论文
+npx -y markreview ./paper.md       # 直接打开本地任意 Markdown 稿件（无需 AI 客户端）
+```
+
+---
+
+## 快速接入（主流 AI 客户端通用）
+
+### 1. Claude Code
+
+```bash
+claude mcp add markreview -- npx -y markreview
+```
+
+### 2. Claude Desktop（`claude_desktop_config.json`）
+
+```json
+{
+  "mcpServers": {
+    "markreview": {
+      "command": "npx",
+      "args": ["-y", "markreview"]
+    }
+  }
+}
+```
+
+### 3. Cursor（`~/.cursor/mcp.json`）
 
 <a href="https://cursor.com/en/install-mcp?name=markreview&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIm1hcmtyZXZpZXciXX0%3D">
   <picture>
@@ -83,7 +111,21 @@
 }
 ```
 
-### 2. Codex（`~/.codex/config.toml`）
+### 4. VS Code（`.vscode/mcp.json`）
+
+```json
+{
+  "servers": {
+    "markreview": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "markreview"]
+    }
+  }
+}
+```
+
+### 5. Codex（`~/.codex/config.toml`）
 
 ```toml
 [mcp_servers.markreview]
@@ -91,7 +133,7 @@ command = "npx"
 args = ["-y", "markreview", "--mode=browser"]
 ```
 
-### 3. DSH / DeepSeek Harness（`cordis.yml`）
+### 6. DSH / DeepSeek Harness（`cordis.yml`）
 
 ```yaml
 markreview:
@@ -102,19 +144,39 @@ markreview:
     - --mode=auto
 ```
 
-### 4. ZCode
+### 7. ZCode
 
 按标准 stdio MCP 服务器接入 `npx -y markreview`，ZCode 原生支持通过 `@modelcontextprotocol/ext-apps` 渲染 `ui://md-review/app.html`。
 
-### 5. Antigravity 插件
+### 8. Antigravity 插件
 
 将本仓库复制到 `~/.gemini/config/plugins/md-review/`，执行 `npm ci && npm run build`，在插件管理器启用 **MarkReview** 即可；在本地开发仓修改后可直接执行 `npm run sync:local` 一键同步。
 
-### 独立终端打开（无需任何 AI 客户端）
+### Git 仓库建议（`.gitignore`）
 
-```bash
-npx -y markreview --serve ./paper.md
+批注与基线均保存在稿件旁的 `.md-review/` 中，原 `.md` 文件 100% 零污染。建议在 `.gitignore` 中排除临时截图快照（如不想提交个人审阅记录，也可整目录忽略）：
+
+```gitignore
+.md-review/annotated/
+# 如不希望提交批注记录，可取消下面注释：
+# .md-review/
 ```
+
+---
+
+## 编辑器原生插件 + `.markreview/` Protocol v2 联合协议（v0.8.0 新增！）
+
+MarkReview 现已通过轻量化零守护进程协议（`.markreview/`，Obsidian Sync / iCloud 可选非点目录 `_markreview/`）统一打通 **Markdown（`.md`）与 LaTeX（`.tex`）**：
+
+- **超轻量 VS Code / Cursor / Windsurf / Antigravity 原生插件（`packages/vscode`，`.vsix` 仅约 46 KiB，冷启动约 28 ms）**：
+  - 零双份 CodeMirror 6、零常驻守护进程、零 SQLite。
+  - 原生 `CommentController` 页边批注、修订高亮装饰、富交互悬停卡片（一键接受/拒绝、BibTeX `\cite` 文献悬停、跨文件 `\eqref` 公式预览）、`CodeLens`、侧边栏 **Review Stream**、原生 `WorkspaceEdit`（完整 `Ctrl+Z` 撤销栈 + `diff3` 保护人工修改防覆盖）。
+  - 完整 **多文件 `.tex` 论文支持**（`% !TEX root`、`\input`/`\include`、`\graphicspath`、软换行归一化 Diff 防排版假红线、按需调用本机 `pdftoppm`/`mutool`/`gs`/`sips` 栅格化矢量 `.pdf` 插图框选标注，并桥接 LaTeX Workshop SyncTeX 跳转 PDF）。
+  - 按需弹出 **插图框选标注器** 与 **只读 Word 审读视图**（关闭即彻底释放内存）。
+  - 可直接从 GitHub Releases 下载 `vscode-markreview-0.8.0.vsix` 并执行 `code --install-extension vscode-markreview-0.8.0.vsix` 安装。
+- **轻量 Obsidian 桌面端插件（`packages/obsidian`，`main.js` 仅约 86 KiB，`isDesktopOnly: true`）**：
+  - 零双份 CodeMirror 6，严格 `.mr-obs-*` 样式隔离（不干扰主题、Callout 或 Dataview）。
+  - 原生侧边栏 **Review Stream** + 可选 **只读 Word 审读标签页** + 可配置 `_markreview/` 非点目录，天然兼容 Obsidian Sync 与 iCloud。
 
 ---
 
@@ -129,8 +191,9 @@ npx -y markreview --serve ./paper.md
 
 ```bash
 npm install
-npm run build
-npm test
+npm run typecheck:all
+npm run build:all
+npm run test:all
 ```
 
 ## 开源协议

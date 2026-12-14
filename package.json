@@ -1,6 +1,7 @@
 {
   "name": "markreview",
-  "version": "0.7.0",
+  "version": "0.8.0",
+  "mcpName": "io.github.Zheng-QianChen/markreview",
   "description": "MarkReview — Word-style academic Markdown live reviewer & MCP App for AI agents (Antigravity, Cursor, Codex, ZCode, DSH): Obsidian Live Preview, live Track Changes, clean sidecar comments, offline KaTeX, and Word (.docx) / LaTeX (.tex) export with native annotations.",
   "license": "MIT",
   "author": "Zheng-QianChen",
@@ -23,6 +24,10 @@
     "latex",
     "docx",
     "katex",
+    "claude",
+    "claude-code",
+    "vscode",
+    "research",
     "cursor",
     "codex",
     "antigravity",
@@ -49,10 +54,17 @@
     "LICENSE"
   ],
   "scripts": {
+    "typecheck": "node ./node_modules/typescript/lib/tsc.js --noEmit",
+    "typecheck:all": "node ./node_modules/typescript/lib/tsc.js --noEmit && node ./node_modules/typescript/lib/tsc.js -p packages/core/tsconfig.json --noEmit && node ./node_modules/typescript/lib/tsc.js -p packages/vscode/tsconfig.json --noEmit && node ./node_modules/typescript/lib/tsc.js -p packages/obsidian/tsconfig.json --noEmit",
     "build": "node scripts/build.mjs",
+    "build:core": "node scripts/build-core.mjs",
+    "build:vscode": "node scripts/build-vscode.mjs",
+    "build:obsidian": "node scripts/build-obsidian.mjs",
+    "build:all": "node scripts/build-core.mjs && node scripts/build.mjs && node scripts/build-vscode.mjs && node scripts/build-obsidian.mjs",
     "test": "node tests/run-tests.mjs",
+    "test:all": "node packages/core/tests/core-tests.mjs && node tests/run-tests.mjs && node packages/vscode/tests/vscode-smoke.mjs && node packages/obsidian/tests/obsidian-smoke.mjs",
     "sync:local": "node scripts/sync-local-plugin.mjs",
-    "prepublishOnly": "npm run build && npm test"
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "devDependencies": {
     "@codemirror/commands": "^6.11.2",
@@ -64,10 +76,14 @@
     "@lezer/markdown": "^1.8.3",
     "@modelcontextprotocol/ext-apps": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.12.0",
+    "@types/katex": "^0.16.8",
+    "@types/node": "^26.6.12",
+    "@types/vscode": "^1.85.0",
     "diff": "^7.0.0",
     "esbuild": "^0.25.0",
     "katex": "^0.16.21",
     "marked": "^15.0.0",
+    "typescript": "^7.0.2",
     "zod": "^3.24.0"
   }
 }

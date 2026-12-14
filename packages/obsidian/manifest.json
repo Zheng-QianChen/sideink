@@ -1,0 +1,10 @@
+{
+  "id": "markreview",
+  "name": "MarkReview",
+  "version": "0.8.0",
+  "minAppVersion": "1.5.0",
+  "description": "Word-style Track Changes, zero-pollution margin comments (.markreview/ or _markreview/ Protocol v2), AI Commenter threads, and Read-Only Word Review Leaf for Human <-> AI co-editing.",
+  "author": "Zheng-QianChen",
+  "authorUrl": "https://github.com/Zheng-QianChen/markreview",
+  "isDesktopOnly": true
+}

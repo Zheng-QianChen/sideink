@@ -1,0 +1,292 @@
+{
+  "name": "vscode-markreview",
+  "displayName": "MarkReview — Word-Style Markdown & LaTeX Reviewer",
+  "description": "Ultra-light native Word-style Track Changes, zero-pollution margin comments, visual figure box annotations, and AI co-editing (.markreview/ Protocol v2) for Markdown (.md) and LaTeX (.tex) manuscripts.",
+  "version": "0.8.0",
+  "publisher": "zheng-qianchen",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Zheng-QianChen/markreview.git"
+  },
+  "homepage": "https://github.com/Zheng-QianChen/markreview",
+  "bugs": {
+    "url": "https://github.com/Zheng-QianChen/markreview/issues"
+  },
+  "keywords": [
+    "markdown",
+    "latex",
+    "tex",
+    "track-changes",
+    "comments",
+    "academic-writing",
+    "review",
+    "ai",
+    "mcp",
+    "word"
+  ],
+  "categories": [
+    "Other",
+    "Visualization",
+    "Linters",
+    "Formatters"
+  ],
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onLanguage:markdown",
+    "onLanguage:latex",
+    "onLanguage:tex",
+    "workspaceContains:.markreview/project.json",
+    "workspaceContains:_markreview/project.json",
+    "onView:markreview.streamView"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "markreview-sidebar",
+          "title": "MarkReview",
+          "icon": "assets/sidebar-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "markreview-sidebar": [
+        {
+          "id": "markreview.streamView",
+          "name": "Review Stream"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "markreview.addComment",
+        "title": "MarkReview: Add Comment on Selection",
+        "icon": "$(comment)"
+      },
+      {
+        "command": "markreview.lockBaseline",
+        "title": "MarkReview: Set Current Document as Track Changes Baseline",
+        "icon": "$(pin)"
+      },
+      {
+        "command": "markreview.acceptHunk",
+        "title": "MarkReview: Accept Tracked Change",
+        "icon": "$(check)"
+      },
+      {
+        "command": "markreview.rejectHunk",
+        "title": "MarkReview: Reject Tracked Change (diff3 Safe)",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "markreview.acceptAllHunks",
+        "title": "MarkReview: Accept All Tracked Changes",
+        "icon": "$(check-all)"
+      },
+      {
+        "command": "markreview.rejectAllHunks",
+        "title": "MarkReview: Reject All Tracked Changes",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "markreview.applyProposal",
+        "title": "MarkReview: Apply AI Edit Proposal",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "markreview.dismissProposal",
+        "title": "MarkReview: Dismiss AI Edit Proposal",
+        "icon": "$(close)"
+      },
+      {
+        "command": "markreview.annotateFigure",
+        "title": "MarkReview: Box-Annotate Figure",
+        "icon": "$(file-media)"
+      },
+      {
+        "command": "markreview.openWordReviewView",
+        "title": "MarkReview: Open Read-Only Word Review View",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "markreview.jumpToPdf",
+        "title": "MarkReview: Jump to LaTeX PDF (SyncTeX)",
+        "icon": "$(file-pdf)"
+      },
+      {
+        "command": "markreview.copyNotesForAi",
+        "title": "MarkReview: Copy Open Comments for AI Agent",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "markreview.toggleSoftWrapDiff",
+        "title": "MarkReview: Toggle Soft-Wrap Normalized Diff"
+      },
+      {
+        "command": "markreview.migrateLegacySidecar",
+        "title": "MarkReview: Migrate Legacy .md-review/ to .markreview/ v2"
+      },
+      {
+        "command": "markreview.configureMcpBridge",
+        "title": "MarkReview: Configure Workspace AI MCP Bridge"
+      },
+      {
+        "command": "markreview.refreshStream",
+        "title": "MarkReview: Refresh Review Stream",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "markreview.resolveThread",
+        "title": "MarkReview: Resolve Comment Thread",
+        "icon": "$(pass)"
+      },
+      {
+        "command": "markreview.reopenThread",
+        "title": "MarkReview: Reopen Comment Thread",
+        "icon": "$(issues)"
+      },
+      {
+        "command": "markreview.deleteThread",
+        "title": "MarkReview: Delete Comment Thread",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "markreview.submitNativeComment",
+        "title": "Save Comment"
+      },
+      {
+        "command": "markreview.replyNativeComment",
+        "title": "Reply"
+      },
+      {
+        "command": "markreview.quickMenu",
+        "title": "MarkReview: Quick Actions"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "markreview.addComment",
+        "key": "alt+m",
+        "mac": "alt+m",
+        "when": "editorTextFocus && (editorLangId == markdown || editorLangId == latex || editorLangId == tex)"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "markreview.addComment",
+          "when": "editorLangId == markdown || editorLangId == latex || editorLangId == tex",
+          "group": "1_markreview@1"
+        },
+        {
+          "command": "markreview.annotateFigure",
+          "when": "editorLangId == markdown || editorLangId == latex || editorLangId == tex",
+          "group": "1_markreview@2"
+        },
+        {
+          "command": "markreview.lockBaseline",
+          "when": "editorLangId == markdown || editorLangId == latex || editorLangId == tex",
+          "group": "1_markreview@3"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "markreview.openWordReviewView",
+          "when": "editorLangId == markdown",
+          "group": "navigation@1"
+        },
+        {
+          "command": "markreview.jumpToPdf",
+          "when": "editorLangId == latex || editorLangId == tex",
+          "group": "navigation@1"
+        },
+        {
+          "command": "markreview.copyNotesForAi",
+          "when": "editorLangId == markdown || editorLangId == latex || editorLangId == tex",
+          "group": "navigation@2"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "markreview.refreshStream",
+          "when": "view == markreview.streamView",
+          "group": "navigation"
+        },
+        {
+          "command": "markreview.copyNotesForAi",
+          "when": "view == markreview.streamView",
+          "group": "navigation"
+        }
+      ],
+      "comments/commentThread/context": [
+        {
+          "command": "markreview.submitNativeComment",
+          "when": "commentController == markreview && commentIsEmpty == false",
+          "group": "inline"
+        },
+        {
+          "command": "markreview.replyNativeComment",
+          "when": "commentController == markreview && commentIsEmpty == false",
+          "group": "inline"
+        }
+      ],
+      "comments/commentThread/title": [
+        {
+          "command": "markreview.resolveThread",
+          "when": "commentController == markreview && commentThread == open",
+          "group": "inline@1"
+        },
+        {
+          "command": "markreview.reopenThread",
+          "when": "commentController == markreview && commentThread == resolved",
+          "group": "inline@1"
+        },
+        {
+          "command": "markreview.deleteThread",
+          "when": "commentController == markreview",
+          "group": "inline@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "MarkReview",
+      "properties": {
+        "markreview.authorName": {
+          "type": "string",
+          "default": "Author",
+          "description": "Default reviewer name for comments created in VS Code."
+        },
+        "markreview.sidecarDir": {
+          "type": "string",
+          "enum": [".markreview", "_markreview"],
+          "default": ".markreview",
+          "description": "Sidecar folder name (use _markreview for Obsidian Sync / iCloud compatibility)."
+        },
+        "markreview.softWrapDiff": {
+          "type": "boolean",
+          "default": true,
+          "description": "Ignore intra-paragraph line wrapping reflows in Track Changes diffs (especially helpful for .tex files)."
+        },
+        "markreview.showCodeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inline Accept/Reject CodeLens actions above tracked changes, proposals, and figures."
+        },
+        "markreview.autoRegisterMcp": {
+          "type": "boolean",
+          "default": false,
+          "description": "Expose MarkReview MCP server definition automatically via VS Code's MCP provider API when supported."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "typecheck": "node ../../node_modules/typescript/lib/tsc.js -p tsconfig.json --noEmit",
+    "build": "node ../../scripts/build-vscode.mjs"
+  }
+}

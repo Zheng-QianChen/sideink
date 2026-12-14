@@ -1,8 +1,12 @@
 node_modules/
 dist/
+packages/*/dist/
 .md-review/
+.markreview/local/
+_markreview/local/
 .data/
 *.tgz
+*.vsix
 *.log
 *.bak
 .DS_Store

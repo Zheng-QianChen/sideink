@@ -145,7 +145,10 @@ export interface I18nDict {
   btnResolve: string;
   btnReopen: string;
   btnDelete: string;
+  btnUndo: string;
   btnSave: string;
+  commentDeletedUndo: string;
+  commentRestoredToast: string;
   badgeResolved: string;
   badgeOrphan: string;
   badgeOrphanTitle: string;
@@ -310,7 +313,10 @@ const ZH: I18nDict = {
   btnResolve: '解决',
   btnReopen: '重开',
   btnDelete: '删除',
+  btnUndo: '撤销',
   btnSave: '保存',
+  commentDeletedUndo: '已删除批注',
+  commentRestoredToast: '已撤销删除',
   badgeResolved: '已解决',
   badgeOrphan: '锚点已变',
   badgeOrphanTitle: '正文已改动，原锚点文字不再完全匹配（点击仍可跳至原行号附近）',
@@ -366,8 +372,8 @@ const EN: I18nDict = {
   optCommentColor: 'Comment Colors',
   optColorByAuthor: 'By Reviewer',
   optColorByCategory: 'By Category',
-  optAiRole: 'AI Reviewer Role',
-  aiRoleDefaultName: 'AI Reviewer',
+  optAiRole: 'AI Commenter Role',
+  aiRoleDefaultName: 'AI Commenter',
   reviewerPickerTitle: (name) => `Color for ${name}`,
   reviewerChipColorTip: 'Click dot to change reviewer color',
   reviewerChipFilterTip: 'Click to filter by this reviewer (click again for all)',
@@ -475,7 +481,10 @@ const EN: I18nDict = {
   btnResolve: 'Resolve',
   btnReopen: 'Reopen',
   btnDelete: 'Delete',
+  btnUndo: 'Undo',
   btnSave: 'Save',
+  commentDeletedUndo: 'Comment deleted',
+  commentRestoredToast: 'Comment restored',
   badgeResolved: 'Resolved',
   badgeOrphan: 'Anchor shifted',
   badgeOrphanTitle: 'Text changed since comment was anchored (clicking still jumps near original line)',

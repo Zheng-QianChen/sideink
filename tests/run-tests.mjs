@@ -339,8 +339,9 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
 
       const toolsResp = await s.rpc('tools/list', {});
       const names = toolsResp.result.tools.map((t) => t.name);
-      assert.equal(names.length, 7, `Non-UI host must expose only 7 model tools; got ${names.length}: ${names.join(', ')}`);
+      assert.equal(names.length, 8, `Non-UI host must expose only 8 model tools; got ${names.length}: ${names.join(', ')}`);
       assert.ok(names.includes('add_review_comment'), 'Expected add_review_comment model tool');
+      assert.ok(names.includes('propose_edit'), 'Expected Option C propose_edit model tool');
 
       // First open_md_review MUST trigger First-Run Onboarding!
       const open1 = await s.rpc('tools/call', {
@@ -372,13 +373,13 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
         name: 'add_review_comment',
         arguments: {
           filePath: mdPath,
-          quote: 'linear scaling',
+          quote: 'large-scale alloy simulations',
           body: 'Consider adding strong-scaling efficiency numbers alongside weak scaling.',
           category: 'question',
         },
       });
       assert.ok(!addAiResp.result.isError, addAiResp.result.content[0].text);
-      assert.equal(addAiResp.result.structuredContent.author, 'AI Reviewer');
+      assert.equal(addAiResp.result.structuredContent.author, 'AI Commenter');
       assert.ok(addAiResp.result.structuredContent.lineHint >= 1);
 
       // Second open_md_review MUST NOT trigger onboarding again!
@@ -537,15 +538,93 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
         const pyCmd = pyTokens[0];
         const pyPrefix = pyTokens.slice(1);
         const pyInspect =
-          'import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); doc=z.read("word/document.xml").decode(); com=z.read("word/comments.xml").decode() if "word/comments.xml" in z.namelist() else ""; print(int("<w:ins " in doc), int("<w:del " in doc), int("<w:delText" in doc), int("Clarify scaling complexity" in com), int("Enlarge legend font" in com), int("Local MD/MC Algorithms" in doc), int("未自动定位的审阅批注" not in doc))';
+          'import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); doc=z.read("word/document.xml").decode(); com=z.read("word/comments.xml").decode() if "word/comments.xml" in z.namelist() else ""; print(int("<w:ins " in doc), int("<w:del " in doc), int("<w:delText" in doc), int("Clarify scaling complexity" in com), int("Enlarge legend font" in com), int("Local MD/MC Algorithms" in doc), int("附：未直接定位到正文的审阅批注" not in doc), int("\\ue010" not in doc))';
         const flags = execFileSync(pyCmd, [...pyPrefix, '-c', pyInspect, outDocx], { encoding: 'utf8' }).trim();
-        assert.equal(flags, '1 1 1 1 1 1 1', `Expected native OOXML ins/del/delText/comments/figComment/refs/no-appendix; got: ${flags}`);
-        console.log('[PASS] 3a-docx. Native Word OOXML <w:ins>, <w:del>, <w:delText>, figure comments, word/comments.xml & References verified!');
+        assert.equal(flags, '1 1 1 1 1 1 1 1', `Expected native OOXML ins/del/delText/comments/figComment/refs/no-appendix/no-pua; got: ${flags}`);
+
+        // Verify M0 bugfixes: PUA sentinel stripping in code/math blocks, explicit SVG warning placeholder, and directory-safe figure matching!
+        const m0Dir = path.join(tmpRoot, 'm0-docx-edge');
+        fs.mkdirSync(path.join(m0Dir, 'exp1'), { recursive: true });
+        fs.mkdirSync(path.join(m0Dir, 'exp2'), { recursive: true });
+        fs.writeFileSync(path.join(m0Dir, 'exp1', 'loss.png'), png1x1);
+        fs.writeFileSync(path.join(m0Dir, 'exp2', 'loss.png'), png1x1);
+        fs.writeFileSync(path.join(m0Dir, 'diagram.svg'), '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>', 'utf8');
+        const m0MdPath = path.join(m0Dir, 'edge.md');
+        const m0Base = '## Edge\n\n```py\nx = 1\n```\n\n$$\na = 1\n$$\n\n![Exp1](exp1/loss.png)\n\n![Exp2](exp2/loss.png)\n\n![Vec](diagram.svg)\n';
+        const m0Cur = '## Edge\n\n```py\nx = 2\n```\n\n$$\na = 2\n$$\n\n![Exp1](exp1/loss.png)\n\n![Exp2](exp2/loss.png)\n\n![Vec](diagram.svg)\n';
+        fs.writeFileSync(m0MdPath, m0Base, 'utf8');
+        const m0Sidecar = lib.loadOrInitSidecar(m0MdPath, m0Base);
+        m0Sidecar.comments.push({
+          id: 'cmt-exp2-only',
+          quote: 'Exp2',
+          prefix: '',
+          suffix: '',
+          headingContext: 'Edge',
+          lineHint: 12,
+          body: 'Only for exp2 loss chart',
+          author: 'Author',
+          category: 'revision',
+          status: 'open',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          replies: [],
+          imageAnchor: { src: 'exp2/loss.png', kind: 'point', x: 0.5, y: 0.5, w: 0, h: 0 },
+        });
+        lib.saveSidecar(m0MdPath, m0Sidecar);
+        fs.writeFileSync(m0MdPath, m0Cur, 'utf8');
+        const edgeRpc = await s.rpc('tools/call', {
+          name: 'export_reviewed_paper',
+          arguments: {
+            filePath: m0MdPath,
+            format: 'docx',
+            includeComments: true,
+            includeTrackChanges: true,
+            workspaceRoot: m0Dir,
+          },
+        });
+        assert.ok(!edgeRpc.result.isError, edgeRpc.result.content[0].text);
+        const edgeDocxPath = edgeRpc.result.structuredContent.outputPath;
+        assert.ok(fs.existsSync(edgeDocxPath));
+        const edgeInspect =
+          'import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); doc=z.read("word/document.xml").decode(); com=z.read("word/comments.xml").decode() if "word/comments.xml" in z.namelist() else ""; print(int("\\ue010" not in doc and "\\ue011" not in doc and "\\ue012" not in doc and "\\ue013" not in doc), int("Figure not embedded: diagram.svg" in doc), int(com.count("Only for exp2 loss chart") == 1), int("附：未直接定位到正文的审阅批注" not in doc))';
+        const edgeFlags = execFileSync(pyCmd, [...pyPrefix, '-c', edgeInspect, edgeDocxPath], { encoding: 'utf8' }).trim();
+        assert.equal(edgeFlags, '1 1 1 1', `Expected M0 .docx edge invariants (no PUA / SVG warning / single exp2 comment / no appendix); got: ${edgeFlags}`);
+        console.log('[PASS] 3a-docx. Native Word OOXML <w:ins>, <w:del>, <w:delText>, figure comments, M0 PUA/SVG/dir-safe invariants & References verified!');
       } else {
         console.log('[SKIP] 3a-docx. python-docx not installed in this environment');
       }
 
-      console.log('[PASS] 3a. Codex/DSH mode (7-tool gating, AI Reviewer role, first-run onboarding, loopback security)');
+      // Verify Option C propose_edit + Protocol v2 .tex support over real MCP stdio!
+      const texDir = path.join(tmpRoot, 'mcp-tex-v2');
+      fs.mkdirSync(texDir, { recursive: true });
+      const texFile = path.join(texDir, 'main.tex');
+      fs.writeFileSync(texFile, '\\section{Intro}\nOriginal claim in LaTeX.\n', 'utf8');
+      const texCmt = await s.rpc('tools/call', {
+        name: 'add_review_comment',
+        arguments: {
+          filePath: texFile,
+          quote: 'Original claim',
+          body: 'Add citation for this claim.',
+          category: 'citation',
+        },
+      });
+      assert.ok(!texCmt.result.isError, texCmt.result.content[0].text);
+      assert.equal(texCmt.result.structuredContent.protocolVersion, 2);
+      const texProp = await s.rpc('tools/call', {
+        name: 'propose_edit',
+        arguments: {
+          filePath: texFile,
+          oldText: 'Original claim in LaTeX.',
+          newText: 'Verified claim in LaTeX \\cite{wang2024}.',
+          rationale: 'Back claim with citation',
+          workspaceRoot: texDir,
+        },
+      });
+      assert.ok(!texProp.result.isError, texProp.result.content[0].text);
+      assert.equal(texProp.result.structuredContent.status, 'pending');
+      assert.equal(fs.readFileSync(texFile, 'utf8'), '\\section{Intro}\nOriginal claim in LaTeX.\n', 'propose_edit must keep source .tex untouched');
+
+      console.log('[PASS] 3a. Codex/DSH mode (8-tool gating, AI Commenter role, .tex Protocol v2, propose_edit, onboarding, loopback security)');
     } finally {
       s.child.kill();
     }
@@ -567,10 +646,48 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
       s.notify('notifications/initialized', {});
       await new Promise((r) => setTimeout(r, 120));
       const toolsResp = await s.rpc('tools/list', {});
-      assert.equal(toolsResp.result.tools.length, 24, `MCP Apps host expected 24 tools, got ${toolsResp.result.tools.length}`);
-      console.log('[PASS] 3b. Antigravity/Cursor/ZCode MCP Apps mode (24 tools enabled)');
+      assert.equal(toolsResp.result.tools.length, 25, `MCP Apps host expected 25 tools, got ${toolsResp.result.tools.length}`);
+      console.log('[PASS] 3b. Antigravity/Cursor/ZCode MCP Apps mode (25 tools enabled)');
     } finally {
       s.child.kill();
+    }
+  }
+
+  // 4. M0 CLI UX Checks (--help, --version, --demo --no-open)
+  {
+    const verOut = execFileSync(process.execPath, [DIST_SERVER, '--version'], { encoding: 'utf8' }).trim();
+    assert.match(verOut, /^\d+\.\d+\.\d+$/, `Expected semver from --version, got: ${verOut}`);
+    const helpOut = execFileSync(process.execPath, [DIST_SERVER, '--help'], { encoding: 'utf8' });
+    assert.ok(helpOut.includes('--demo') && helpOut.includes('--serve') && helpOut.includes('--stdio'), 'Expected CLI help text');
+
+    const demoChild = spawn(process.execPath, [DIST_SERVER, '--demo', '--no-open'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, MD_REVIEW_DATA_DIR: tmpDataDir },
+    });
+    try {
+      const demoUrl = await new Promise((resolve, reject) => {
+        let out = '';
+        const t = setTimeout(() => reject(new Error(`--demo timed out; output=${out}`)), 8000);
+        demoChild.stdout.on('data', (chunk) => {
+          out += chunk.toString('utf8');
+          const m = out.match(/http:\/\/127\.0\.0\.1:\d+\/\?token=[a-f0-9]+/);
+          if (m) {
+            clearTimeout(t);
+            resolve(m[0]);
+          }
+        });
+        demoChild.on('exit', (code) => {
+          clearTimeout(t);
+          reject(new Error(`--demo exited prematurely (${code}): ${out}`));
+        });
+      });
+      const resp = await fetch(demoUrl);
+      assert.equal(resp.status, 200, 'Expected HTTP 200 from --demo server');
+      const html = await resp.text();
+      assert.ok(html.includes('MarkReview'), 'Expected MarkReview UI HTML from --demo server');
+      console.log('[PASS] 4. CLI ergonomics (--version, --help, --demo interactive workspace)');
+    } finally {
+      demoChild.kill();
     }
   }
 

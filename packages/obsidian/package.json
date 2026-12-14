@@ -1,0 +1,10 @@
+{
+  "name": "obsidian-markreview",
+  "version": "0.8.0",
+  "description": "Lightweight desktop-only Obsidian plugin for MarkReview (.markreview/ & _markreview/ Protocol v2): native Review Stream sidebar, O2-Lite Read-Only Word Review Leaf, Track Changes & AI Commenter loop.",
+  "license": "MIT",
+  "scripts": {
+    "typecheck": "node ../../node_modules/typescript/lib/tsc.js -p tsconfig.json --noEmit",
+    "build": "node ../../scripts/build-obsidian.mjs"
+  }
+}

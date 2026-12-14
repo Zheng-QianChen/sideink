@@ -276,23 +276,19 @@ export class LocalBrowserBridge {
 
 export function openUrlInPreferredBrowser(url: string): boolean {
   try {
+    const customBrowser = process.env.MD_REVIEW_BROWSER?.trim();
+    if (customBrowser && fs.existsSync(customBrowser)) {
+      const child = spawn(customBrowser, [url], { detached: true, stdio: 'ignore', windowsHide: true });
+      child.unref();
+      return true;
+    }
     if (process.platform === 'win32') {
-      const edgeCandidates = [
-        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-      ];
-      const edgeExe = edgeCandidates.find((p) => fs.existsSync(p));
-      if (edgeExe) {
-        const child = spawn(edgeExe, [url], { detached: true, stdio: 'ignore', windowsHide: true });
-        child.unref();
-        return true;
-      }
-      const fallback = spawn('cmd', ['/c', 'start', '', url], {
+      const child = spawn('cmd', ['/c', 'start', '', url], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
       });
-      fallback.unref();
+      child.unref();
       return true;
     }
     if (process.platform === 'darwin') {

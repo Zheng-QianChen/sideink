@@ -1,0 +1,22 @@
+{
+  "name": "@markreview/core",
+  "version": "0.8.0",
+  "description": "Lightweight zero-DOM core engine for MarkReview: .markreview/ Protocol v2 single-thread sidecar store, atomic CAS lock, academic Markdown/LaTeX soft-wrap diff3 engine, and multi-file .tex project graph.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "typecheck": "node ../../node_modules/typescript/lib/tsc.js --noEmit",
+    "build": "node ../../scripts/build-core.mjs"
+  }
+}

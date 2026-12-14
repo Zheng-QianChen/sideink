@@ -1,8 +1,8 @@
 {
   "name": "md-review",
   "displayName": "MarkReview",
-  "version": "0.7.0",
-  "description": "MarkReview — Word-style academic Markdown live reviewer: Obsidian Live Preview, live Track Changes (accept/reject), clean sidecar margin comments, offline KaTeX math, bilingual UI (zh/en), and Word (.docx) / LaTeX (.tex) export with native annotations.",
+  "version": "0.8.0",
+  "description": "MarkReview — Word-style academic Markdown & LaTeX live reviewer: Obsidian Live Preview, live Track Changes (accept/reject + diff3 safe revert), clean .markreview/ & .md-review/ sidecar comments, visual figure box annotations, AI Commenter role, bilingual UI (zh/en), and Word (.docx) / LaTeX (.tex) export.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open my paper Markdown file in MarkReview so I can add Word-style comments",

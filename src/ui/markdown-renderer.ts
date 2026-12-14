@@ -68,9 +68,14 @@ export function imageRefsMatch(a: string | undefined | null, b: string | undefin
   const nb = normalizeImageRef(b);
   if (!na || !nb) return false;
   if (na === nb) return true;
-  const ba = na.split('/').pop() || '';
-  const bb = nb.split('/').pop() || '';
-  return Boolean(ba && ba === bb);
+  // Only fall back to basename when at least one side is a bare filename (e.g. Obsidian ![[fig.png]])
+  // so exp1/loss.png NEVER cross-contaminates exp2/loss.png!
+  if (!na.includes('/') || !nb.includes('/')) {
+    const ba = na.split('/').pop() || '';
+    const bb = nb.split('/').pop() || '';
+    return Boolean(ba && ba === bb);
+  }
+  return false;
 }
 
 export function describeImageRegionUi(anchor: ImageAnchorUI, lang: 'zh-CN' | 'en' = 'zh-CN'): string {

@@ -25,6 +25,7 @@ import {
   LivePaperEditor,
   extractTocFromText,
   resolveCommentAnchorInMarkdown,
+  setLiveEditorLanguage,
   type LiveOverlayConfig,
   type LiveTocHeading,
   type ResolvedCommentAnchor,
@@ -151,7 +152,7 @@ const isStandaloneBrowserMode = Boolean(bridgeConfig);
 const app = isStandaloneBrowserMode
   ? null
   : new App(
-      { name: 'MarkReview', version: '0.7.0' },
+      { name: 'MarkReview', version: '0.8.0' },
       { availableDisplayModes: ['inline', 'fullscreen'] },
       { autoResize: false },
     );
@@ -292,6 +293,7 @@ function applyEffectiveTheme() {
 function applyStaticI18n() {
   const d = t();
   document.documentElement.lang = state.resolvedLang;
+  setLiveEditorLanguage(state.resolvedLang);
   const setTxt = (id: string, val: string) => {
     const el = document.getElementById(id);
     if (el) el.textContent = val;
@@ -449,7 +451,7 @@ function applyZoom(nextPercent: number, options?: { persist?: boolean; toast?: b
   });
 
   if (options?.persist !== false) scheduleSaveUiPrefs();
-  if (options?.toast) showToast(`页面缩放：${clamped}%`, 1000);
+  if (options?.toast) showToast(bi(`页面缩放：${clamped}%`, `Zoom: ${clamped}%`), 1000);
 }
 
 function extractImageRefsClient(md: string): string[] {
@@ -554,7 +556,7 @@ async function refreshSingleImage(
     const res = await loadPaperImageOnDemand(rawSrc, { force: true });
     if (!res.ok || !res.dataUri) {
       if (!options?.silent) {
-        showToast(`刷新图片失败：${res.reason || rawSrc}`, 3400);
+        showToast(bi(`刷新图片失败：${res.reason || rawSrc}`, `Failed to reload figure: ${res.reason || rawSrc}`), 3400);
       }
       return false;
     }
@@ -675,12 +677,82 @@ function hydratePendingImages(container: HTMLElement) {
   }
 }
 
-function showToast(msg: string, duration = 2600) {
+function bi(zh: string, en: string): string {
+  return state.resolvedLang === 'en' ? en : zh;
+}
+
+interface PendingDeleteEntry {
+  filePath: string;
+  comment: ReviewCommentUI;
+  index: number;
+  timer: number;
+}
+let pendingCommentDelete: PendingDeleteEntry | null = null;
+
+async function commitPendingCommentDelete(entry: PendingDeleteEntry): Promise<void> {
+  if (pendingCommentDelete === entry) {
+    window.clearTimeout(entry.timer);
+    pendingCommentDelete = null;
+  }
+  try {
+    const res = await callTool<{ comments: ReviewCommentUI[]; sidecarMtimeMs?: number }>('review_delete_comment', {
+      filePath: entry.filePath,
+      commentId: entry.comment.id,
+    });
+    if (state.doc && state.doc.filePath === entry.filePath) {
+      state.doc.comments = res.comments;
+      if (res.sidecarMtimeMs) state.lastSidecarMtimeMs = res.sidecarMtimeMs;
+      renderAll({ preserveSelection: true });
+    }
+  } catch (err) {
+    if (state.doc && state.doc.filePath === entry.filePath && state.doc.comments) {
+      if (!state.doc.comments.some((c) => c.id === entry.comment.id)) {
+        state.doc.comments.splice(Math.min(entry.index, state.doc.comments.length), 0, entry.comment);
+        renderAll({ preserveSelection: true });
+      }
+    }
+    showToast(bi(`删除批注失败：${err instanceof Error ? err.message : String(err)}`, `Delete failed: ${err instanceof Error ? err.message : String(err)}`), 3500);
+  }
+}
+
+function flushPendingCommentDeleteSync() {
+  if (!pendingCommentDelete) return;
+  const entry = pendingCommentDelete;
+  window.clearTimeout(entry.timer);
+  pendingCommentDelete = null;
+  void commitPendingCommentDelete(entry);
+}
+
+window.addEventListener('beforeunload', flushPendingCommentDeleteSync);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') flushPendingCommentDeleteSync();
+});
+
+function showToast(msg: string, duration = 2600, action?: { label: string; onClick: () => void }) {
   const el = $('toast');
-  el.textContent = msg;
+  el.innerHTML = '';
+  const span = document.createElement('span');
+  span.textContent = msg;
+  el.appendChild(span);
+  if (action) {
+    el.classList.add('has-action');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'toast-undo-btn';
+    btn.textContent = action.label;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      el.classList.remove('show', 'has-action');
+      if (toastTimer) window.clearTimeout(toastTimer);
+      action.onClick();
+    });
+    el.appendChild(btn);
+  } else {
+    el.classList.remove('has-action');
+  }
   el.classList.add('show');
   if (toastTimer) window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => el.classList.remove('show'), duration);
+  toastTimer = window.setTimeout(() => el.classList.remove('show', 'has-action'), duration);
 }
 
 function escapeHtml(s: string): string {
@@ -1262,7 +1334,7 @@ async function loadDocument(
     }
   } catch (err) {
     if (seq === state.loadSeq) {
-      showToast(`加载失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+      showToast(bi(`加载失败：${err instanceof Error ? err.message : String(err)}`, `Load failed: ${err instanceof Error ? err.message : String(err)}`), 4000);
     }
   } finally {
     if (seq === state.loadSeq) {
@@ -1313,7 +1385,7 @@ async function saveContentToDisk(options?: { force?: boolean; silent?: boolean }
       if (res.conflict) {
         state.hasConflict = true;
         $('conflictBar').classList.add('open');
-        showToast('检测到外部修改冲突，请选择覆盖或重载', 4000);
+        showToast(bi('检测到外部修改冲突，请选择覆盖或重载', 'External file change detected — choose Overwrite or Reload'), 4000);
         return false;
       }
 
@@ -1346,14 +1418,14 @@ async function saveContentToDisk(options?: { force?: boolean; silent?: boolean }
 
       if (!options?.silent) {
         if (res.preservedPriorBaseline) {
-          showToast('已保存（因存在未处理的待审修订，已保留原基线）', 3200);
+          showToast(bi('已保存（因存在未处理的待审修订，已保留原基线）', 'Saved (kept original baseline due to pending revisions)'), 3200);
         } else {
-          showToast(state.trackChanges ? '已保存（Word 修订留痕已更新）' : '已保存');
+          showToast(state.trackChanges ? bi('已保存（Word 修订留痕已更新）', 'Saved (Track Changes updated)') : bi('已保存', 'Saved'));
         }
       }
       return true;
     } catch (err) {
-      showToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+      showToast(bi(`保存失败：${err instanceof Error ? err.message : String(err)}`, `Save failed: ${err instanceof Error ? err.message : String(err)}`), 4000);
       return false;
     } finally {
       state.saving = false;
@@ -2781,9 +2853,9 @@ async function submitNewComment() {
     closePopovers();
     renderAll({ preserveSelection: true });
     scrollCardIntoView(res.comment.id);
-    showToast('已添加批注');
+    showToast(bi('已添加批注', 'Comment added'));
   } catch (err) {
-    showToast(`保存批注失败：${err instanceof Error ? err.message : String(err)}`, 3500);
+    showToast(bi(`保存批注失败：${err instanceof Error ? err.message : String(err)}`, `Failed to save comment: ${err instanceof Error ? err.message : String(err)}`), 3500);
   }
 }
 
@@ -2953,7 +3025,7 @@ async function openFigureAnnotator(rawSrc: string, focusCommentId?: string | nul
       imgEl.src = loaded.dataUri;
       if (loaded.mtimeMs) state.figModal.imageMtimeMs = loaded.mtimeMs;
     } else {
-      showToast(`无法加载图片：${loaded.reason || rawSrc}`, 3400);
+      showToast(bi(`无法加载图片：${loaded.reason || rawSrc}`, `Cannot load figure: ${loaded.reason || rawSrc}`), 3400);
       closeFigureAnnotator();
       return;
     }
@@ -2976,7 +3048,10 @@ function findFigureHeadingAndLine(rawSrc: string): { headingContext: string; lin
   for (let i = 0; i < lines.length; i++) {
     const hm = lines[i].match(/^#{1,6}\s+(.+)$/);
     if (hm) headingContext = hm[1].trim();
-    const imgM = lines[i].match(/!\[[^\]]*\]\(([^)\n]+)\)/) || lines[i].match(/<img\b[^>]*\bsrc=["']([^"']+)["']/i);
+    const imgM =
+      lines[i].match(/!\[[^\]]*\]\(([^)\n]+)\)/) ||
+      lines[i].match(/!\[\[([^\]|\n]+?)(?:\|[^\]]*)?\]\]/) ||
+      lines[i].match(/<img\b[^>]*\bsrc=["']([^"']+)["']/i);
     if (imgM) {
       const cleaned = imgM[1].trim().replace(/^<|>$/g, '').replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, '').trim();
       if (imageRefsMatch(cleaned, rawSrc)) {
@@ -3153,7 +3228,7 @@ async function submitFigureAnnotation() {
     scrollCardIntoView(res.comment.id);
     showToast(state.resolvedLang === 'en' ? 'Figure annotation saved' : '已保存图片框选批注');
   } catch (err) {
-    showToast(`保存图片批注失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+    showToast(bi(`保存图片批注失败：${err instanceof Error ? err.message : String(err)}`, `Failed to save figure note: ${err instanceof Error ? err.message : String(err)}`), 3600);
   }
 }
 
@@ -3189,7 +3264,7 @@ function stepRevision(delta: number) {
   } else {
     liveEditor?.scrollToRevision(target.id);
   }
-  showToast(`修订 ${nextIdx + 1} / ${revs.length}`, 1200);
+  showToast(bi(`修订 ${nextIdx + 1} / ${revs.length}`, `Change ${nextIdx + 1} / ${revs.length}`), 1200);
 }
 
 function buildAiFeedbackPrompt(): { text: string; count: number } | null {
@@ -3208,7 +3283,7 @@ function buildAiFeedbackPrompt(): { text: string; count: number } | null {
       'Guidelines:',
       '1. Keep the source `.md` file 100% clean — do NOT inject raw comment markers into the Markdown.',
       '2. Edit the `.md` file directly while preserving my locked Track Changes baseline so I can review and Accept/Reject each hunk in MarkReview.',
-      '3. Call `reply_review_comment` for each addressed comment explaining your edit briefly, or `add_review_comment` to leave your own AI Reviewer margin comments (MarkReview auto-syncs changes).',
+      '3. Call `reply_review_comment` for each addressed comment explaining your edit briefly, or `add_review_comment` to leave your own AI Commenter margin comments (MarkReview auto-syncs changes).',
       '',
       'Review Comments:',
     ];
@@ -3340,7 +3415,7 @@ async function copyCommentsPromptForCli() {
   }
   const prompt = buildAiFeedbackPrompt();
   if (!prompt) {
-    showToast('没有可复制的未解决批注');
+    showToast(bi('没有可复制的未解决批注', 'No open comments to copy'));
     return;
   }
   try {
@@ -3350,7 +3425,7 @@ async function copyCommentsPromptForCli() {
       `已锁定基线并复制 ${prompt.count} 条批注指令，直接粘贴发给 AI 即可`,
     );
   } catch (err) {
-    showToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, 3500);
+    showToast(bi(`操作失败：${err instanceof Error ? err.message : String(err)}`, `Action failed: ${err instanceof Error ? err.message : String(err)}`), 3500);
   }
 }
 
@@ -3363,7 +3438,7 @@ async function sendCommentsToAi() {
   }
   const prompt = buildAiFeedbackPrompt();
   if (!prompt) {
-    showToast('没有可发送的未解决批注');
+    showToast(bi('没有可发送的未解决批注', 'No open comments to send'));
     return;
   }
   if (!app) {
@@ -3387,7 +3462,7 @@ async function sendCommentsToAi() {
     state.selectedCommentIds.clear();
     renderHeaderState();
     renderReviewSidebar({ force: true });
-    showToast(`已将 ${prompt.count} 条批注发送给 AI 修改`);
+    showToast(bi(`已将 ${prompt.count} 条批注发送给 AI 修改`, `Sent ${prompt.count} comment(s) to AI`));
   } catch {
     await copyTextWithModalFallback(
       prompt.text,
@@ -3399,7 +3474,7 @@ async function sendCommentsToAi() {
 async function attachCommentsToContext() {
   const prompt = buildAiFeedbackPrompt();
   if (!prompt) {
-    showToast('没有可附加的批注');
+    showToast(bi('没有可附加的批注', 'No comments to attach'));
     return;
   }
   if (!app) {
@@ -3410,9 +3485,9 @@ async function attachCommentsToContext() {
     await app.updateModelContext({
       content: [{ type: 'text', text: prompt.text }],
     });
-    showToast(`已将 ${prompt.count} 条批注附加到你的下一条对话输入`);
+    showToast(bi(`已将 ${prompt.count} 条批注附加到你的下一条对话输入`, `Attached ${prompt.count} comment(s) to your next prompt`));
   } catch (err) {
-    showToast(`附加失败：${err instanceof Error ? err.message : String(err)}`, 3500);
+    showToast(bi(`附加失败：${err instanceof Error ? err.message : String(err)}`, `Attach failed: ${err instanceof Error ? err.message : String(err)}`), 3500);
   }
 }
 
@@ -3500,7 +3575,7 @@ async function checkExternalUpdates() {
     }
 
     await loadDocument(doc.filePath, doc.workspaceRoot, { preserveScroll: true, skipIfDirty: true });
-    showToast('检测到外部更新，已静默同步（保留阅读位置）');
+    showToast(bi('检测到外部更新，已静默同步（保留阅读位置）', 'Synced external disk update (reading position preserved)'));
   } catch {
     // ignore transient poll errors
   }
@@ -3525,16 +3600,16 @@ async function acceptHunkAction(hunkId: string) {
       if (payload.baseline && state.doc) state.doc.baseline = payload.baseline;
       if (payload.mtimeMs) state.lastMtimeMs = payload.mtimeMs;
       if (payload.sidecarMtimeMs) state.lastSidecarMtimeMs = payload.sidecarMtimeMs;
-      showToast('已接受该处修订（检测到同时输入，保留了你的新编辑）', 3000);
+      showToast(bi('已接受该处修订（检测到同时输入，保留了你的新编辑）', 'Accepted change (preserved concurrent edits)'), 3000);
       return;
     }
     applyFullDocumentPayload(payload, false);
     state.activeRevId = null;
     renderAll({ preserveSelection: true });
     window.requestAnimationFrame(() => { $('liveScroll').scrollTop = prevScroll; });
-    showToast('已接受该处修订');
+    showToast(bi('已接受该处修订', 'Change accepted'));
   } catch (err) {
-    showToast(`接受修订失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+    showToast(bi(`接受修订失败：${err instanceof Error ? err.message : String(err)}`, `Accept failed: ${err instanceof Error ? err.message : String(err)}`), 3600);
   } finally {
     state.hunkBusy = false;
   }
@@ -3559,16 +3634,16 @@ async function rejectHunkAction(hunkId: string) {
       if (payload.mtimeMs) state.lastMtimeMs = payload.mtimeMs;
       state.staleOnDisk = true;
       renderHeaderState();
-      showToast('修订已在磁盘还原，但编辑器有未保存新输入，请刷新确认', 3600);
+      showToast(bi('修订已在磁盘还原，但编辑器有未保存新输入，请刷新确认', 'Reverted on disk; unsaved editor input detected — reload to confirm'), 3600);
       return;
     }
     applyFullDocumentPayload(payload, false);
     state.activeRevId = null;
     renderAll({ preserveSelection: true });
     window.requestAnimationFrame(() => { $('liveScroll').scrollTop = prevScroll; });
-    showToast('已拒绝并还原该处修订');
+    showToast(bi('已拒绝并还原该处修订', 'Change rejected and reverted'));
   } catch (err) {
-    showToast(`拒绝修订失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+    showToast(bi(`拒绝修订失败：${err instanceof Error ? err.message : String(err)}`, `Reject failed: ${err instanceof Error ? err.message : String(err)}`), 3600);
   } finally {
     state.hunkBusy = false;
   }
@@ -3665,7 +3740,7 @@ function wireEvents() {
   $('citePickerBtn').addEventListener('click', (e) => {
     e.stopPropagation();
     if (state.viewMode === 'original') {
-      showToast('原始稿模式为只读');
+      showToast(bi('原始稿模式为只读', 'Original view is read-only'));
       return;
     }
     toggleDropdown('citeMenu');
@@ -3713,7 +3788,13 @@ function wireEvents() {
   $('trackChangesToggleBtn').addEventListener('click', () => {
     const pending = getEffectiveRevisions().length;
     if (state.trackChanges && pending > 0) {
-      showToast(`当前有 ${pending} 处待审修订；先「全收」或锁定新基线后关闭修订才会纯净无痕`, 3400);
+      showToast(
+        bi(
+          `当前有 ${pending} 处待审修订；先「全收」或锁定新基线后关闭修订才会纯净无痕`,
+          `${pending} pending change(s) remain — accept all or set a new baseline first for a clean draft`,
+        ),
+        3400,
+      );
     }
     state.trackChanges = !state.trackChanges;
     liveEditor?.updateOverlay(buildOverlayConfig());
@@ -3802,7 +3883,11 @@ function wireEvents() {
   $('autoSaveToggleBtn').addEventListener('click', () => {
     state.autoSave = !state.autoSave;
     renderHeaderState();
-    showToast(state.autoSave ? '已开启自动保存' : '已关闭自动保存（Ctrl+S 手动保存）');
+    showToast(
+      state.autoSave
+        ? bi('已开启自动保存', 'Auto-save enabled')
+        : bi('已关闭自动保存（Ctrl+S 手动保存）', 'Auto-save off (press Ctrl+S to save)'),
+    );
   });
 
   // Prev / Next revision navigation
@@ -3819,7 +3904,7 @@ function wireEvents() {
   document.querySelectorAll<HTMLButtonElement>('[data-fmt]').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (state.viewMode === 'original') {
-        showToast('原始稿模式为只读，请切换到「标记」或「最终」编辑');
+        showToast(bi('原始稿模式为只读，请切换到「标记」或「最终」编辑', 'Original view is read-only — switch to Markup or Final to edit'));
         return;
       }
       liveEditor?.insertAcademicSnippet(btn.dataset.fmt!);
@@ -4056,7 +4141,7 @@ function wireEvents() {
         window.requestAnimationFrame(() => liveEditor?.requestMeasure());
       }
     } catch {
-      showToast('当前宿主暂不支持切换全屏模式');
+      showToast(bi('当前宿主暂不支持切换全屏模式', 'Fullscreen mode is not supported by this host'));
     }
   });
 
@@ -4149,7 +4234,9 @@ function wireEvents() {
       return;
     }
     try {
-      await app.request(
+      await (app as unknown as {
+        request: (req: { method: string; params?: Record<string, unknown> }, schema: unknown) => Promise<unknown>;
+      }).request(
         {
           method: 'com.google.antigravity/toggle-aux-pane',
           params: { tabType: 'fileView', uri: toFileUri(state.doc.filePath) },
@@ -4195,9 +4282,9 @@ function wireEvents() {
       state.activeRevId = null;
       closePopovers();
       renderAll({ preserveSelection: true });
-      showToast('已全部接受修订并更新基线');
+      showToast(bi('已全部接受修订并更新基线', 'Accepted all changes and updated baseline'));
     } catch (err) {
-      showToast(`全部接受失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+      showToast(bi(`全部接受失败：${err instanceof Error ? err.message : String(err)}`, `Accept all failed: ${err instanceof Error ? err.message : String(err)}`), 3600);
     } finally {
       state.hunkBusy = false;
     }
@@ -4208,7 +4295,13 @@ function wireEvents() {
     if (!state.rejectAllArmed) {
       state.rejectAllArmed = true;
       renderHeaderState();
-      showToast('再次点击「⚠ 确认全拒」以还原全部修改（旧稿会自动备份到历史基线）', 4000);
+      showToast(
+        bi(
+          '再次点击「⚠ 确认全拒」以还原全部修改（旧稿会自动备份到历史基线）',
+          'Click "Confirm Reject" again to revert all changes (previous edits are auto-backed up)',
+        ),
+        4000,
+      );
       if (rejectConfirmTimer) window.clearTimeout(rejectConfirmTimer);
       rejectConfirmTimer = window.setTimeout(() => {
         state.rejectAllArmed = false;
@@ -4228,9 +4321,15 @@ function wireEvents() {
       state.activeRevId = null;
       closePopovers();
       renderAll({ preserveSelection: true });
-      showToast('已全部拒绝修订并还原至基线（原改动已自动备份至「选项 → 修订基线快照」）', 3800);
+      showToast(
+        bi(
+          '已全部拒绝修订并还原至基线（原改动已自动备份至「选项 → 修订基线快照」）',
+          'Rejected all changes and reverted to baseline (prior draft backed up in Options -> Baseline Snapshots)',
+        ),
+        3800,
+      );
     } catch (err) {
-      showToast(`全部拒绝失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+      showToast(bi(`全部拒绝失败：${err instanceof Error ? err.message : String(err)}`, `Reject all failed: ${err instanceof Error ? err.message : String(err)}`), 3600);
     } finally {
       state.hunkBusy = false;
       renderHeaderState();
@@ -4253,9 +4352,9 @@ function wireEvents() {
       if (state.dirty) return;
       applyFullDocumentPayload(payload, false);
       renderAll({ preserveSelection: true });
-      showToast('已将当前文档保存为新的修订基线');
+      showToast(bi('已将当前文档保存为新的修订基线', 'Saved current manuscript as the new baseline'));
     } catch (err) {
-      showToast(`锁定基线失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+      showToast(bi(`锁定基线失败：${err instanceof Error ? err.message : String(err)}`, `Failed to save baseline: ${err instanceof Error ? err.message : String(err)}`), 3600);
     }
   });
 
@@ -4277,9 +4376,9 @@ function wireEvents() {
       applyFullDocumentPayload(payload, false);
       state.viewMode = 'all';
       renderAll({ preserveSelection: true });
-      showToast('已切换至历史基线进行修订对比');
+      showToast(bi('已切换至历史基线进行修订对比', 'Switched to historical baseline for diffing'));
     } catch (err) {
-      showToast(`切换基线失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+      showToast(bi(`切换基线失败：${err instanceof Error ? err.message : String(err)}`, `Failed to switch baseline: ${err instanceof Error ? err.message : String(err)}`), 3600);
     }
   });
 
@@ -4660,7 +4759,7 @@ function wireEvents() {
         state.replyingCommentId = null;
         renderReviewSidebar({ force: true });
       } catch (err) {
-        showToast(`回复失败：${err instanceof Error ? err.message : String(err)}`, 3500);
+        showToast(bi(`回复失败：${err instanceof Error ? err.message : String(err)}`, `Reply failed: ${err instanceof Error ? err.message : String(err)}`), 3500);
       }
       return;
     }
@@ -4700,7 +4799,7 @@ function wireEvents() {
         state.editingCommentId = null;
         renderAll({ preserveSelection: true });
       } catch (err) {
-        showToast(`更新批注失败：${err instanceof Error ? err.message : String(err)}`, 3500);
+        showToast(bi(`更新批注失败：${err instanceof Error ? err.message : String(err)}`, `Update failed: ${err instanceof Error ? err.message : String(err)}`), 3500);
       }
       return;
     }
@@ -4720,9 +4819,9 @@ function wireEvents() {
         if (res.sidecarMtimeMs) state.lastSidecarMtimeMs = res.sidecarMtimeMs;
         if (nextStatus === 'resolved') state.selectedCommentIds.delete(cid);
         renderAll({ preserveSelection: true });
-        showToast(nextStatus === 'resolved' ? '已标记为已解决' : '已重新打开批注');
+        showToast(nextStatus === 'resolved' ? bi('已标记为已解决', 'Marked as resolved') : bi('已重新打开批注', 'Comment reopened'));
       } catch (err) {
-        showToast(`切换批注状态失败：${err instanceof Error ? err.message : String(err)}`, 3500);
+        showToast(bi(`切换批注状态失败：${err instanceof Error ? err.message : String(err)}`, `Status update failed: ${err instanceof Error ? err.message : String(err)}`), 3500);
       }
       return;
     }
@@ -4731,19 +4830,42 @@ function wireEvents() {
     if (delBtn) {
       e.stopPropagation();
       const cid = delBtn.dataset.deleteComment!;
-      try {
-        const res = await callTool<{ comments: ReviewCommentUI[]; sidecarMtimeMs?: number }>('review_delete_comment', {
-          filePath: doc.filePath,
-          commentId: cid,
-        });
-        doc.comments = res.comments;
-        if (res.sidecarMtimeMs) state.lastSidecarMtimeMs = res.sidecarMtimeMs;
+      // Flush any earlier pending delete immediately before queuing a new one
+      if (pendingCommentDelete) {
+        await commitPendingCommentDelete(pendingCommentDelete);
+      }
+      const comments = doc.comments || [];
+      const idx = comments.findIndex((c) => c.id === cid);
+      if (idx >= 0) {
+        const removed = comments[idx];
+        comments.splice(idx, 1);
         state.selectedCommentIds.delete(cid);
         if (state.activeCommentId === cid) state.activeCommentId = null;
         renderAll({ preserveSelection: true });
-        showToast('已删除批注');
-      } catch (err) {
-        showToast(`删除批注失败：${err instanceof Error ? err.message : String(err)}`, 3500);
+        const entry: PendingDeleteEntry = {
+          filePath: doc.filePath,
+          comment: removed,
+          index: idx,
+          timer: 0,
+        };
+        entry.timer = window.setTimeout(() => {
+          void commitPendingCommentDelete(entry);
+        }, 5000);
+        pendingCommentDelete = entry;
+        showToast(t().commentDeletedUndo, 5200, {
+          label: t().btnUndo,
+          onClick: () => {
+            if (pendingCommentDelete === entry) {
+              window.clearTimeout(entry.timer);
+              pendingCommentDelete = null;
+              if (state.doc && state.doc.filePath === entry.filePath && state.doc.comments) {
+                state.doc.comments.splice(Math.min(entry.index, state.doc.comments.length), 0, entry.comment);
+                renderAll({ preserveSelection: true });
+              }
+              showToast(t().commentRestoredToast, 1800);
+            }
+          },
+        });
       }
       return;
     }
@@ -4965,5 +5087,5 @@ async function bootstrap() {
 
 bootstrap().catch((err) => {
   console.error('[md-review UI] bootstrap error:', err);
-  showToast(`初始化连接失败：${String(err)}`, 5000);
+  showToast(bi(`初始化连接失败：${String(err)}`, `Initialization failed: ${String(err)}`), 5000);
 });

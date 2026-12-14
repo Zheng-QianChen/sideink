@@ -124,7 +124,7 @@ export interface MarkdownFileItem {
   hasPendingChanges: boolean;
 }
 
-const ALLOWED_MD_EXTS = new Set(['.md', '.markdown', '.mdx']);
+const ALLOWED_MD_EXTS = new Set(['.md', '.markdown', '.mdx', '.tex', '.ltx']);
 const VALID_CATEGORIES = new Set<CommentCategory>(['revision', 'question', 'citation', 'polish', 'praise']);
 const SLEEP_SAB = new Int32Array(new SharedArrayBuffer(4));
 
@@ -203,7 +203,7 @@ export function assertMarkdownPath(mdFilePath: string): string {
   const absPath = path.resolve(mdFilePath);
   const ext = path.extname(absPath).toLowerCase();
   if (!ALLOWED_MD_EXTS.has(ext)) {
-    throw new Error(`MD Review only supports Markdown files (.md, .markdown, .mdx); got: ${path.basename(absPath)}`);
+    throw new Error(`MarkReview only supports Markdown/LaTeX files (.md, .markdown, .mdx, .tex, .ltx); got: ${path.basename(absPath)}`);
   }
   return absPath;
 }
