@@ -20,12 +20,19 @@
 </p>
 
 <p align="center">
+  <img src="./docs/demo.gif" alt="Sideink 完整演示：Word 风格修订、页边批注、插图框选标注、零源码污染与深色模式" width="100%" />
+</p>
+
+<details>
+<summary>查看高清静态浅色 / 深色截图</summary>
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/preview-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="./docs/preview-light.png" />
     <img src="./docs/preview-light.png" alt="Sideink 学术论文实时审阅与修订留痕界面" width="100%" />
   </picture>
 </p>
+</details>
 
 ---
 

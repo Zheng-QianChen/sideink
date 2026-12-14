@@ -20,12 +20,19 @@
 </p>
 
 <p align="center">
+  <img src="./docs/demo.gif" alt="Sideink interactive walkthrough: Track Changes, margin comments, figure box annotation, zero source pollution, and dark mode" width="100%" />
+</p>
+
+<details>
+<summary>Static high-DPI Light / Dark screenshots</summary>
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/preview-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="./docs/preview-light.png" />
     <img src="./docs/preview-light.png" alt="Sideink live preview with Track Changes and margin comments" width="100%" />
   </picture>
 </p>
+</details>
 
 ---
 
