@@ -10,7 +10,7 @@ const distDir = path.join(root, 'dist');
 
 fs.mkdirSync(distDir, { recursive: true });
 
-// 1. Build self-contained Node ESM MCP Server -> dist/server.mjs (with CLI shebang for `npx markreview`)
+// 1. Build self-contained Node ESM MCP Server -> dist/server.mjs (with CLI shebang for `npx sideink`)
 const serverOutPath = path.join(distDir, 'server.mjs');
 await esbuild.build({
   entryPoints: [path.join(root, 'src', 'server.ts')],

@@ -1,8 +1,9 @@
-import fs from 'node:fs';
-import path from 'node:path';
+import fs from 'fs';
+import path from 'path';
 import {
   App,
   ItemView,
+  MarkdownRenderer,
   MarkdownView,
   Modal,
   Notice,
@@ -13,9 +14,8 @@ import {
   type TFile,
   type WorkspaceLeaf,
 } from 'obsidian';
-import { marked } from 'marked';
 import {
-  MarkReviewProtocolStore,
+  SideinkProtocolStore,
   acceptHunkOnBaseline,
   computeRevisionsV3,
   extractSectionHeadingAtLine,
@@ -28,26 +28,39 @@ import {
   type SidecarDirName,
 } from '../../core/src/index.js';
 
-export const VIEW_TYPE_STREAM = 'markreview-stream-view';
-export const VIEW_TYPE_READ_LEAF = 'markreview-read-leaf-view';
+export const VIEW_TYPE_STREAM = 'sideink-stream-view';
+export const VIEW_TYPE_READ_LEAF = 'sideink-read-leaf-view';
 
-export interface MarkReviewObsidianSettings {
+export interface SideinkObsidianSettings {
   authorName: string;
   sidecarDir: SidecarDirName;
   softWrapDiff: boolean;
 }
 
-const DEFAULT_SETTINGS: MarkReviewObsidianSettings = {
+const DEFAULT_SETTINGS: SideinkObsidianSettings = {
   authorName: 'Author',
-  sidecarDir: '_markreview',
+  sidecarDir: '_sideink',
   softWrapDiff: true,
 };
 
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+function clearElement(el: HTMLElement): void {
+  while (el.firstChild) {
+    el.removeChild(el.firstChild);
+  }
 }
 
-class MarkReviewCommentModal extends Modal {
+function makeEl<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+class SideinkCommentModal extends Modal {
   private body = '';
   private category: CommentCategory = 'revision';
 
@@ -62,17 +75,11 @@ class MarkReviewCommentModal extends Modal {
 
   onOpen(): void {
     const { contentEl } = this;
-    contentEl.className = 'mr-obs-modal';
-    contentEl.innerHTML = '';
+    contentEl.className = 'si-obs-modal';
+    clearElement(contentEl);
 
-    const h = document.createElement('h3');
-    h.textContent = 'Add MarkReview Comment';
-    contentEl.appendChild(h);
-
-    const q = document.createElement('div');
-    q.className = 'mr-obs-quote';
-    q.textContent = this.quote.slice(0, 180);
-    contentEl.appendChild(q);
+    contentEl.appendChild(makeEl('h3', undefined, 'Add Sideink Comment'));
+    contentEl.appendChild(makeEl('div', 'si-obs-quote', this.quote.slice(0, 180)));
 
     let authorVal = this.defaultAuthor;
 
@@ -95,16 +102,14 @@ class MarkReviewCommentModal extends Modal {
       });
     });
 
-    const ta = document.createElement('textarea');
+    const ta = makeEl('textarea');
     ta.placeholder = 'Write your review comment (saved cleanly outside your note)...';
     ta.addEventListener('input', () => {
       this.body = ta.value;
     });
     contentEl.appendChild(ta);
 
-    const saveBtn = document.createElement('button');
-    saveBtn.textContent = 'Save Comment';
-    saveBtn.className = 'mod-cta';
+    const saveBtn = makeEl('button', 'mod-cta', 'Save Comment');
     saveBtn.addEventListener('click', () => {
       if (!this.body.trim()) {
         new Notice('Please enter a comment body.');
@@ -117,12 +122,12 @@ class MarkReviewCommentModal extends Modal {
   }
 
   onClose(): void {
-    this.contentEl.innerHTML = '';
+    clearElement(this.contentEl);
   }
 }
 
-class MarkReviewStreamView extends ItemView {
-  constructor(leaf: WorkspaceLeaf, private readonly plugin: MarkReviewObsidianPlugin) {
+class SideinkStreamView extends ItemView {
+  constructor(leaf: WorkspaceLeaf, private readonly plugin: SideinkObsidianPlugin) {
     super(leaf);
   }
 
@@ -131,7 +136,7 @@ class MarkReviewStreamView extends ItemView {
   }
 
   getDisplayText(): string {
-    return 'MarkReview Stream';
+    return 'Sideink Stream';
   }
 
   getIcon(): string {
@@ -143,29 +148,22 @@ class MarkReviewStreamView extends ItemView {
   }
 
   async onClose(): Promise<void> {
-    this.contentEl.innerHTML = '';
+    clearElement(this.contentEl);
   }
 
   async render(): Promise<void> {
     const el = this.contentEl;
-    el.innerHTML = '';
-    el.className = 'mr-obs-stream';
+    clearElement(el);
+    el.className = 'si-obs-stream';
 
     const state = await this.plugin.loadActiveFileState();
 
-    const header = document.createElement('div');
-    header.className = 'mr-obs-header';
-    const title = document.createElement('div');
-    title.className = 'mr-obs-title';
-    title.textContent = state ? state.file.basename : 'MarkReview';
-    header.appendChild(title);
+    const header = makeEl('div', 'si-obs-header');
+    header.appendChild(makeEl('div', 'si-obs-title', state ? state.file.basename : 'Sideink'));
 
-    const actions = document.createElement('div');
-    actions.className = 'mr-obs-actions';
+    const actions = makeEl('div', 'si-obs-actions');
     const addBtn = (label: string, onClick: () => void) => {
-      const b = document.createElement('button');
-      b.className = 'mr-obs-btn';
-      b.textContent = label;
+      const b = makeEl('button', 'si-obs-btn', label);
       b.addEventListener('click', onClick);
       actions.appendChild(b);
     };
@@ -176,60 +174,53 @@ class MarkReviewStreamView extends ItemView {
     el.appendChild(header);
 
     if (!state) {
-      const empty = document.createElement('div');
-      empty.className = 'mr-obs-empty';
-      empty.textContent = 'Open a Markdown note to inspect Track Changes and margin comments.';
-      el.appendChild(empty);
+      el.appendChild(
+        makeEl('div', 'si-obs-empty', 'Open a Markdown note to inspect Track Changes and margin comments.'),
+      );
       return;
     }
 
-    // Warn gently if Obsidian Sync / iCloud created a conflicted copy inside sidecar dir
-    if (state.conflictCopyCount > 0) {
-      const warn = document.createElement('div');
-      warn.className = 'mr-obs-empty';
-      warn.textContent = `Note: ${state.conflictCopyCount} sync conflict copy file(s) detected in ${this.plugin.settings.sidecarDir}/threads/.`;
-      el.appendChild(warn);
+    if (state.conflictBothDirs) {
+      el.appendChild(
+        makeEl(
+          'div',
+          'si-obs-empty',
+          'Warning: Both .sideink/ and _sideink/ exist in this vault. Merge or remove one folder to keep clients aligned.',
+        ),
+      );
     }
 
-    // Section 1: Pending Track Changes
-    const revHead = document.createElement('div');
-    revHead.className = 'mr-obs-section-title';
-    revHead.textContent = `Track Changes (${state.hunks.length})`;
-    el.appendChild(revHead);
+    if (state.conflictCopyCount > 0) {
+      el.appendChild(
+        makeEl(
+          'div',
+          'si-obs-empty',
+          `Note: ${state.conflictCopyCount} sync conflict copy file(s) detected in ${state.activeSidecarDir}/threads/.`,
+        ),
+      );
+    }
 
+    el.appendChild(makeEl('div', 'si-obs-section-title', `Track Changes (${state.hunks.length})`));
     if (state.hunks.length === 0) {
-      const none = document.createElement('div');
-      none.className = 'mr-obs-empty';
-      none.textContent = 'No pending revisions since baseline.';
-      el.appendChild(none);
+      el.appendChild(makeEl('div', 'si-obs-empty', 'No pending revisions since baseline.'));
     } else {
       for (const h of state.hunks) {
         el.appendChild(this.renderHunkCard(state.file, h));
       }
     }
 
-    // Section 2: Option C Proposals
     if (state.proposals.length > 0) {
-      const propHead = document.createElement('div');
-      propHead.className = 'mr-obs-section-title';
-      propHead.textContent = `AI Edit Proposals (${state.proposals.length})`;
-      el.appendChild(propHead);
+      el.appendChild(makeEl('div', 'si-obs-section-title', `AI Edit Proposals (${state.proposals.length})`));
       for (const p of state.proposals) {
         el.appendChild(this.renderProposalCard(state.file, p));
       }
     }
 
-    // Section 3: Comments
-    const cmtHead = document.createElement('div');
-    cmtHead.className = 'mr-obs-section-title';
-    cmtHead.textContent = `Comments (${state.threads.length})`;
-    el.appendChild(cmtHead);
-
+    el.appendChild(makeEl('div', 'si-obs-section-title', `Comments (${state.threads.length})`));
     if (state.threads.length === 0) {
-      const none = document.createElement('div');
-      none.className = 'mr-obs-empty';
-      none.textContent = 'No comments yet. Select text and run "MarkReview: Add Comment on Selection".';
-      el.appendChild(none);
+      el.appendChild(
+        makeEl('div', 'si-obs-empty', 'No comments yet. Select text and run "Sideink: Add Comment on Selection".'),
+      );
     } else {
       for (const thr of state.threads) {
         const anchor = resolveThreadAnchor(state.content, thr, state.hunks);
@@ -239,33 +230,28 @@ class MarkReviewStreamView extends ItemView {
   }
 
   private renderHunkCard(file: TFile, h: RevisionHunkV3): HTMLElement {
-    const card = document.createElement('div');
-    card.className = 'mr-obs-card is-hunk';
-    const head = document.createElement('div');
-    head.className = 'mr-obs-card-head';
-    head.innerHTML = `<span class="mr-obs-author">${escapeHtml(h.type.toUpperCase())}</span><span class="mr-obs-meta">L${h.newLine}</span>`;
+    const card = makeEl('div', 'si-obs-card is-hunk');
+    const head = makeEl('div', 'si-obs-card-head');
+    head.appendChild(makeEl('span', 'si-obs-author', h.type.toUpperCase()));
+    head.appendChild(makeEl('span', 'si-obs-meta', `L${h.newLine}`));
     card.appendChild(head);
 
-    const body = document.createElement('div');
-    body.className = 'mr-obs-body';
-    body.innerHTML =
-      (h.oldText ? `<span class="mr-obs-del">${escapeHtml(h.oldText.slice(0, 120))}</span> ` : '') +
-      (h.newText ? `<span class="mr-obs-ins">${escapeHtml(h.newText.slice(0, 120))}</span>` : '');
+    const body = makeEl('div', 'si-obs-body');
+    if (h.oldText) {
+      body.appendChild(makeEl('span', 'si-obs-del', h.oldText.slice(0, 120)));
+      body.appendChild(document.createTextNode(' '));
+    }
+    if (h.newText) {
+      body.appendChild(makeEl('span', 'si-obs-ins', h.newText.slice(0, 120)));
+    }
     card.appendChild(body);
 
-    const foot = document.createElement('div');
-    foot.className = 'mr-obs-card-foot';
-    const btnJump = document.createElement('button');
-    btnJump.className = 'mr-obs-btn';
-    btnJump.textContent = 'Jump';
+    const foot = makeEl('div', 'si-obs-card-foot');
+    const btnJump = makeEl('button', 'si-obs-btn', 'Jump');
     btnJump.onclick = () => this.plugin.jumpToLine(file, h.newLine);
-    const btnAcc = document.createElement('button');
-    btnAcc.className = 'mr-obs-btn';
-    btnAcc.textContent = 'Accept';
+    const btnAcc = makeEl('button', 'si-obs-btn', 'Accept');
     btnAcc.onclick = () => void this.plugin.acceptHunk(file, h.id);
-    const btnRej = document.createElement('button');
-    btnRej.className = 'mr-obs-btn';
-    btnRej.textContent = 'Reject';
+    const btnRej = makeEl('button', 'si-obs-btn', 'Reject');
     btnRej.onclick = () => void this.plugin.rejectHunk(file, h.id);
     foot.append(btnJump, btnAcc, btnRej);
     card.appendChild(foot);
@@ -273,27 +259,18 @@ class MarkReviewStreamView extends ItemView {
   }
 
   private renderProposalCard(file: TFile, p: EditProposalV2): HTMLElement {
-    const card = document.createElement('div');
-    card.className = 'mr-obs-card is-proposal';
-    const head = document.createElement('div');
-    head.className = 'mr-obs-card-head';
-    head.innerHTML = `<span class="mr-obs-author">✦ ${escapeHtml(p.author)}</span><span class="mr-obs-meta">L${p.lineHint}</span>`;
+    const card = makeEl('div', 'si-obs-card is-proposal');
+    const head = makeEl('div', 'si-obs-card-head');
+    head.appendChild(makeEl('span', 'si-obs-author', `✦ ${p.author}`));
+    head.appendChild(makeEl('span', 'si-obs-meta', `L${p.lineHint}`));
     card.appendChild(head);
 
-    const body = document.createElement('div');
-    body.className = 'mr-obs-body';
-    body.textContent = p.rationale;
-    card.appendChild(body);
+    card.appendChild(makeEl('div', 'si-obs-body', p.rationale));
 
-    const foot = document.createElement('div');
-    foot.className = 'mr-obs-card-foot';
-    const btnApply = document.createElement('button');
-    btnApply.className = 'mr-obs-btn';
-    btnApply.textContent = 'Apply';
+    const foot = makeEl('div', 'si-obs-card-foot');
+    const btnApply = makeEl('button', 'si-obs-btn', 'Apply');
     btnApply.onclick = () => void this.plugin.applyProposal(file, p.id);
-    const btnDis = document.createElement('button');
-    btnDis.className = 'mr-obs-btn';
-    btnDis.textContent = 'Dismiss';
+    const btnDis = makeEl('button', 'si-obs-btn', 'Dismiss');
     btnDis.onclick = () => void this.plugin.dismissProposal(file, p.id);
     foot.append(btnApply, btnDis);
     card.appendChild(foot);
@@ -301,40 +278,28 @@ class MarkReviewStreamView extends ItemView {
   }
 
   private renderThreadCard(file: TFile, thr: ReviewThreadV2, line: number, deleted: boolean): HTMLElement {
-    const card = document.createElement('div');
-    card.className = `mr-obs-card${thr.authorRole === 'ai' ? ' is-ai' : ''}${thr.status === 'resolved' ? ' is-resolved' : ''}`;
+    const card = makeEl(
+      'div',
+      `si-obs-card${thr.authorRole === 'ai' ? ' is-ai' : ''}${thr.status === 'resolved' ? ' is-resolved' : ''}`,
+    );
 
-    const head = document.createElement('div');
-    head.className = 'mr-obs-card-head';
+    const head = makeEl('div', 'si-obs-card-head');
     const prefix = thr.authorRole === 'ai' ? '✦ ' : '';
-    head.innerHTML = `<span class="mr-obs-author">${escapeHtml(prefix + thr.author)}</span><span class="mr-obs-meta">${escapeHtml(thr.category)} · L${line}${deleted ? ' · deleted pin' : ''}</span>`;
+    head.appendChild(makeEl('span', 'si-obs-author', prefix + thr.author));
+    head.appendChild(makeEl('span', 'si-obs-meta', `${thr.category} · L${line}${deleted ? ' · deleted pin' : ''}`));
     card.appendChild(head);
 
-    const quote = document.createElement('div');
-    quote.className = 'mr-obs-quote';
-    quote.textContent = thr.quote.slice(0, 120);
-    card.appendChild(quote);
+    card.appendChild(makeEl('div', 'si-obs-quote', thr.quote.slice(0, 120)));
+    card.appendChild(makeEl('div', 'si-obs-body', thr.body));
 
-    const body = document.createElement('div');
-    body.className = 'mr-obs-body';
-    body.textContent = thr.body;
-    card.appendChild(body);
-
-    const foot = document.createElement('div');
-    foot.className = 'mr-obs-card-foot';
-    const btnJump = document.createElement('button');
-    btnJump.className = 'mr-obs-btn';
-    btnJump.textContent = 'Jump';
+    const foot = makeEl('div', 'si-obs-card-foot');
+    const btnJump = makeEl('button', 'si-obs-btn', 'Jump');
     btnJump.onclick = () => this.plugin.jumpToLine(file, line);
 
-    const btnRes = document.createElement('button');
-    btnRes.className = 'mr-obs-btn';
-    btnRes.textContent = thr.status === 'resolved' ? 'Reopen' : 'Resolve';
+    const btnRes = makeEl('button', 'si-obs-btn', thr.status === 'resolved' ? 'Reopen' : 'Resolve');
     btnRes.onclick = () => void this.plugin.toggleThreadResolved(file, thr.id);
 
-    const btnDel = document.createElement('button');
-    btnDel.className = 'mr-obs-btn';
-    btnDel.textContent = 'Delete';
+    const btnDel = makeEl('button', 'si-obs-btn', 'Delete');
     btnDel.onclick = () => void this.plugin.deleteThread(file, thr.id);
 
     foot.append(btnJump, btnRes, btnDel);
@@ -344,12 +309,12 @@ class MarkReviewStreamView extends ItemView {
 }
 
 /**
- * O2-Lite Read-Only Word Review Leaf:
- * Renders the manuscript with Word-style Track Changes + margin comments inside an isolated `.mr-obs-leaf` pane
- * without injecting a second CodeMirror 6 or colliding with Obsidian themes/Callouts/Dataview!
+ * O2-Lite Read-Only Word Review Leaf (P0-5 Compliant):
+ * - Pure DOM APIs only, zero marked dependency!
+ * - Uses Obsidian's native `MarkdownRenderer.render(...)` -> native MathJax, local images, wikilinks & Callouts!
  */
-class MarkReviewReadLeafView extends ItemView {
-  constructor(leaf: WorkspaceLeaf, private readonly plugin: MarkReviewObsidianPlugin) {
+class SideinkReadLeafView extends ItemView {
+  constructor(leaf: WorkspaceLeaf, private readonly plugin: SideinkObsidianPlugin) {
     super(leaf);
   }
 
@@ -358,7 +323,7 @@ class MarkReviewReadLeafView extends ItemView {
   }
 
   getDisplayText(): string {
-    return 'MarkReview Word View';
+    return 'Sideink Word View';
   }
 
   getIcon(): string {
@@ -370,66 +335,70 @@ class MarkReviewReadLeafView extends ItemView {
   }
 
   async onClose(): Promise<void> {
-    this.contentEl.innerHTML = '';
+    clearElement(this.contentEl);
   }
 
   async render(): Promise<void> {
     const el = this.contentEl;
-    el.innerHTML = '';
-    el.className = 'mr-obs-leaf';
+    clearElement(el);
+    el.className = 'si-obs-leaf';
 
     const state = await this.plugin.loadActiveFileState();
     if (!state) {
-      el.textContent = 'Open a Markdown note to preview Track Changes and margin comments.';
+      el.appendChild(makeEl('div', 'si-obs-empty', 'Open a Markdown note to preview Track Changes and margin comments.'));
       return;
     }
 
+    // Build clean Markdown with standard `~~deleted~~` & `==inserted==` markers rendered natively by Obsidian MarkdownRenderer!
     let merged = '';
     let cursor = 0;
     for (const h of state.hunks) {
       merged += state.content.slice(cursor, h.newStart);
-      if (h.oldText) merged += `<del class="mr-obs-del">${escapeHtml(h.oldText)}</del>`;
-      if (h.newText) merged += `<ins class="mr-obs-ins">${escapeHtml(h.newText)}</ins>`;
+      if (h.oldText) {
+        const cleanDel = h.oldText.replace(/\r?\n/g, ' ').trim();
+        if (cleanDel) merged += `~~${cleanDel}~~ `;
+      }
+      if (h.newText) {
+        const cleanIns = h.newText.replace(/\r?\n/g, ' ').trim();
+        if (cleanIns) merged += `==${cleanIns}==`;
+      }
       cursor = h.newEnd;
     }
     merged += state.content.slice(cursor);
     const bodyMd = merged.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
 
-    const paperPane = document.createElement('div');
-    paperPane.className = 'mr-obs-leaf-paper';
-    const sheet = document.createElement('div');
-    sheet.className = 'mr-obs-leaf-sheet';
-    sheet.innerHTML = marked.parse(bodyMd, { gfm: true }) as string;
+    const paperPane = makeEl('div', 'si-obs-leaf-paper');
+    const sheet = makeEl('div', 'si-obs-leaf-sheet');
+    await MarkdownRenderer.render(this.app, bodyMd, sheet, state.file.path, this);
     paperPane.appendChild(sheet);
 
-    const marginPane = document.createElement('div');
-    marginPane.className = 'mr-obs-leaf-margin';
-    const mTitle = document.createElement('div');
-    mTitle.className = 'mr-obs-section-title';
-    mTitle.textContent = `Margin Comments (${state.threads.length})`;
-    marginPane.appendChild(mTitle);
+    const marginPane = makeEl('div', 'si-obs-leaf-margin');
+    marginPane.appendChild(makeEl('div', 'si-obs-section-title', `Margin Comments (${state.threads.length})`));
 
     for (const thr of state.threads) {
       const anchor = resolveThreadAnchor(state.content, thr, state.hunks);
-      const c = document.createElement('div');
-      c.className = `mr-obs-card${thr.authorRole === 'ai' ? ' is-ai' : ''}`;
-      c.innerHTML = `<div class="mr-obs-card-head"><span class="mr-obs-author">${thr.authorRole === 'ai' ? '✦ ' : ''}${escapeHtml(thr.author)}</span><span class="mr-obs-meta">L${anchor.line}</span></div><div class="mr-obs-body">${escapeHtml(thr.body)}</div>`;
-      c.addEventListener('click', () => this.plugin.jumpToLine(state.file, anchor.line));
-      marginPane.appendChild(c);
+      const card = makeEl('div', `si-obs-card${thr.authorRole === 'ai' ? ' is-ai' : ''}`);
+      const head = makeEl('div', 'si-obs-card-head');
+      head.appendChild(makeEl('span', 'si-obs-author', `${thr.authorRole === 'ai' ? '✦ ' : ''}${thr.author}`));
+      head.appendChild(makeEl('span', 'si-obs-meta', `L${anchor.line}`));
+      card.appendChild(head);
+      card.appendChild(makeEl('div', 'si-obs-body', thr.body));
+      card.addEventListener('click', () => this.plugin.jumpToLine(state.file, anchor.line));
+      marginPane.appendChild(card);
     }
 
     el.append(paperPane, marginPane);
   }
 }
 
-class MarkReviewSettingTab extends PluginSettingTab {
-  constructor(app: App, private readonly plugin: MarkReviewObsidianPlugin) {
+class SideinkSettingTab extends PluginSettingTab {
+  constructor(app: App, private readonly plugin: SideinkObsidianPlugin) {
     super(app, plugin);
   }
 
   display(): void {
     const { containerEl } = this;
-    containerEl.innerHTML = '';
+    clearElement(containerEl);
 
     new Setting(containerEl)
       .setName('Default Reviewer Name')
@@ -444,14 +413,14 @@ class MarkReviewSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
-      .setName('Sidecar Folder Name')
-      .setDesc('Use "_markreview" for Obsidian Sync / iCloud compatibility (hidden dot folders are often skipped), or ".markreview" to match default Git/VS Code setups.')
+      .setName('New Project Sidecar Folder')
+      .setDesc('Used when initializing a new vault (existing .sideink/ or _sideink/ folders are always reused automatically across VS Code, MCP & Obsidian).')
       .addDropdown((dd) => {
-        dd.addOption('_markreview', '_markreview (Obsidian Sync / iCloud safe)');
-        dd.addOption('.markreview', '.markreview (Standard dot folder)');
+        dd.addOption('_sideink', '_sideink (Obsidian Sync / iCloud safe)');
+        dd.addOption('.sideink', '.sideink (Standard Git dot folder)');
         dd.setValue(this.plugin.settings.sidecarDir);
         dd.onChange((v) => {
-          this.plugin.settings.sidecarDir = v === '.markreview' ? '.markreview' : '_markreview';
+          this.plugin.settings.sidecarDir = v === '.sideink' ? '.sideink' : '_sideink';
           void this.plugin.saveSettings();
           void this.plugin.refreshViews();
         });
@@ -471,24 +440,24 @@ class MarkReviewSettingTab extends PluginSettingTab {
   }
 }
 
-export default class MarkReviewObsidianPlugin extends Plugin {
-  settings: MarkReviewObsidianSettings = { ...DEFAULT_SETTINGS };
+export default class SideinkObsidianPlugin extends Plugin {
+  settings: SideinkObsidianSettings = { ...DEFAULT_SETTINGS };
 
   async onload(): Promise<void> {
-    const saved = (await this.loadData()) as Partial<MarkReviewObsidianSettings> | null;
+    const saved = (await this.loadData()) as Partial<SideinkObsidianSettings> | null;
     this.settings = { ...DEFAULT_SETTINGS, ...(saved || {}) };
 
-    this.registerView(VIEW_TYPE_STREAM, (leaf) => new MarkReviewStreamView(leaf, this));
-    this.registerView(VIEW_TYPE_READ_LEAF, (leaf) => new MarkReviewReadLeafView(leaf, this));
-    this.addSettingTab(new MarkReviewSettingTab(this.app, this));
+    this.registerView(VIEW_TYPE_STREAM, (leaf) => new SideinkStreamView(leaf, this));
+    this.registerView(VIEW_TYPE_READ_LEAF, (leaf) => new SideinkReadLeafView(leaf, this));
+    this.addSettingTab(new SideinkSettingTab(this.app, this));
 
-    this.addRibbonIcon('message-square', 'Open MarkReview Stream', () => {
+    this.addRibbonIcon('message-square', 'Open Sideink Stream', () => {
       void this.activateStreamView();
     });
 
     this.addCommand({
       id: 'open-review-stream',
-      name: 'Open MarkReview Stream Sidebar',
+      name: 'Open Sideink Stream Sidebar',
       callback: () => void this.activateStreamView(),
     });
 
@@ -521,7 +490,7 @@ export default class MarkReviewObsidianPlugin extends Plugin {
 
     this.addCommand({
       id: 'migrate-legacy-sidecar',
-      name: 'Migrate Legacy .md-review/ to Protocol v2',
+      name: 'Migrate Legacy .md-review/ or .markreview/ to Sideink',
       callback: () => void this.migrateActiveLegacy(),
     });
 
@@ -545,8 +514,9 @@ export default class MarkReviewObsidianPlugin extends Plugin {
     return this.app.vault.adapter.getBasePath();
   }
 
-  getStore(): MarkReviewProtocolStore {
-    return new MarkReviewProtocolStore(this.getVaultBasePath(), this.settings.sidecarDir);
+  getStoreForFile(absPath?: string): { store: SideinkProtocolStore; conflictBothDirs: boolean } {
+    const { store, resolved } = SideinkProtocolStore.forFile(this.getVaultBasePath(), absPath, this.settings.sidecarDir);
+    return { store, conflictBothDirs: resolved.conflictBothDirs };
   }
 
   getAbsPath(file: TFile): string {
@@ -561,12 +531,14 @@ export default class MarkReviewObsidianPlugin extends Plugin {
     threads: ReviewThreadV2[];
     proposals: EditProposalV2[];
     conflictCopyCount: number;
+    conflictBothDirs: boolean;
+    activeSidecarDir: SidecarDirName;
   } | null> {
     const file = this.app.workspace.getActiveFile();
     if (!file || !['md', 'markdown', 'mdx'].includes(file.extension.toLowerCase())) return null;
     const absPath = this.getAbsPath(file);
     const content = await this.app.vault.read(file);
-    const store = this.getStore();
+    const { store, conflictBothDirs } = this.getStoreForFile(absPath);
     const bl = store.loadOrInitBaseline(absPath, content);
     const hunks = computeRevisionsV3(bl.baselineContent, content, {
       format: 'markdown',
@@ -586,7 +558,17 @@ export default class MarkReviewObsidianPlugin extends Plugin {
       // ignore
     }
 
-    return { file, absPath, content, hunks, threads, proposals, conflictCopyCount };
+    return {
+      file,
+      absPath,
+      content,
+      hunks,
+      threads,
+      proposals,
+      conflictCopyCount,
+      conflictBothDirs,
+      activeSidecarDir: store.sidecarDirName,
+    };
   }
 
   async activateStreamView(): Promise<void> {
@@ -613,10 +595,10 @@ export default class MarkReviewObsidianPlugin extends Plugin {
 
   async refreshViews(): Promise<void> {
     for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_STREAM)) {
-      if (leaf.view instanceof MarkReviewStreamView) await leaf.view.render();
+      if (leaf.view instanceof SideinkStreamView) await leaf.view.render();
     }
     for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_READ_LEAF)) {
-      if (leaf.view instanceof MarkReviewReadLeafView) await leaf.view.render();
+      if (leaf.view instanceof SideinkReadLeafView) await leaf.view.render();
     }
   }
 
@@ -630,9 +612,10 @@ export default class MarkReviewObsidianPlugin extends Plugin {
     const prefix = idx > 0 ? fullText.slice(Math.max(0, idx - 40), idx) : '';
     const suffix = idx >= 0 ? fullText.slice(idx + selected.length, idx + selected.length + 40) : '';
 
-    new MarkReviewCommentModal(this.app, selected, this.settings.authorName, ({ body, author, category }) => {
-      const store = this.getStore();
-      store.createThread(this.getAbsPath(file), {
+    new SideinkCommentModal(this.app, selected, this.settings.authorName, ({ body, author, category }) => {
+      const absPath = this.getAbsPath(file);
+      const { store } = this.getStoreForFile(absPath);
+      store.createThread(absPath, {
         anchor: { kind: 'text', quote: selected, prefix, suffix, sectionPath, lineHint },
         quote: selected,
         sectionPath,
@@ -641,7 +624,7 @@ export default class MarkReviewObsidianPlugin extends Plugin {
         author,
         category,
       });
-      new Notice('MarkReview: Comment saved.');
+      new Notice('Sideink: Comment saved.');
       void this.refreshViews();
     }).open();
   }
@@ -649,23 +632,25 @@ export default class MarkReviewObsidianPlugin extends Plugin {
   async lockActiveBaseline(): Promise<void> {
     const file = this.app.workspace.getActiveFile();
     if (!file) return;
+    const absPath = this.getAbsPath(file);
     const content = await this.app.vault.read(file);
-    this.getStore().setBaseline(this.getAbsPath(file), content, 'Locked Baseline');
-    new Notice('MarkReview: Baseline updated.');
+    this.getStoreForFile(absPath).store.setBaseline(absPath, content, 'Locked Baseline');
+    new Notice('Sideink: Baseline updated.');
     await this.refreshViews();
   }
 
   async recordActiveCheckpoint(): Promise<void> {
     const file = this.app.workspace.getActiveFile();
     if (!file) return;
+    const absPath = this.getAbsPath(file);
     const content = await this.app.vault.read(file);
-    this.getStore().recordCheckpoint(this.getAbsPath(file), content, 'human', 'Obsidian save');
+    this.getStoreForFile(absPath).store.recordCheckpoint(absPath, content, 'human', 'Obsidian save');
   }
 
   async acceptHunk(file: TFile, hunkId: string): Promise<void> {
     const absPath = this.getAbsPath(file);
     const content = await this.app.vault.read(file);
-    const store = this.getStore();
+    const { store } = this.getStoreForFile(absPath);
     const bl = store.loadOrInitBaseline(absPath, content);
     const hunks = computeRevisionsV3(bl.baselineContent, content, { format: 'markdown', softWrap: this.settings.softWrapDiff });
     const hunk = hunks.find((h) => h.id === hunkId);
@@ -677,15 +662,15 @@ export default class MarkReviewObsidianPlugin extends Plugin {
   async rejectHunk(file: TFile, hunkId: string): Promise<void> {
     const absPath = this.getAbsPath(file);
     const content = await this.app.vault.read(file);
-    const store = this.getStore();
+    const { store } = this.getStoreForFile(absPath);
     const bl = store.loadOrInitBaseline(absPath, content);
     const hunks = computeRevisionsV3(bl.baselineContent, content, { format: 'markdown', softWrap: this.settings.softWrapDiff });
     const hunk = hunks.find((h) => h.id === hunkId);
     if (!hunk) return;
-    const lastAi = [...bl.checkpoints].reverse().find((c) => c.actor === 'ai' || c.actor === 'external')?.content || null;
+    const lastAi = store.getLatestActorCheckpointContent(absPath, ['ai', 'external']);
     const merged = rejectHunkWithMerge(bl.baselineContent, lastAi, content, hunk);
     if (!merged.ok || merged.conflict) {
-      new Notice(`MarkReview diff3 Guard: ${merged.reason || 'Concurrent edit conflict detected.'}`);
+      new Notice(`Sideink diff3 Guard: ${merged.reason || 'Concurrent edit conflict detected.'}`);
       return;
     }
     await this.app.vault.modify(file, merged.newDoc);
@@ -694,13 +679,13 @@ export default class MarkReviewObsidianPlugin extends Plugin {
 
   async applyProposal(file: TFile, proposalId: string): Promise<void> {
     const absPath = this.getAbsPath(file);
-    const store = this.getStore();
+    const { store } = this.getStoreForFile(absPath);
     const prop = store.listProposals(absPath, 'pending').find((p) => p.id === proposalId);
     if (!prop) return;
     const content = await this.app.vault.read(file);
     const idx = prop.oldText ? content.indexOf(prop.oldText) : 0;
     if (idx === -1) {
-      new Notice('MarkReview: Proposal target text no longer matches.');
+      new Notice('Sideink: Proposal target text no longer matches.');
       return;
     }
     const next = content.slice(0, idx) + prop.newText + content.slice(idx + prop.oldText.length);
@@ -710,13 +695,14 @@ export default class MarkReviewObsidianPlugin extends Plugin {
   }
 
   async dismissProposal(file: TFile, proposalId: string): Promise<void> {
-    this.getStore().updateProposalStatus(this.getAbsPath(file), proposalId, 'rejected');
+    const absPath = this.getAbsPath(file);
+    this.getStoreForFile(absPath).store.updateProposalStatus(absPath, proposalId, 'rejected');
     await this.refreshViews();
   }
 
   async toggleThreadResolved(file: TFile, threadId: string): Promise<void> {
     const absPath = this.getAbsPath(file);
-    this.getStore().updateThread(absPath, threadId, (c) => ({
+    this.getStoreForFile(absPath).store.updateThread(absPath, threadId, (c) => ({
       ...c,
       status: c.status === 'resolved' ? 'open' : 'resolved',
     }));
@@ -724,7 +710,8 @@ export default class MarkReviewObsidianPlugin extends Plugin {
   }
 
   async deleteThread(file: TFile, threadId: string): Promise<void> {
-    this.getStore().deleteThread(this.getAbsPath(file), threadId);
+    const absPath = this.getAbsPath(file);
+    this.getStoreForFile(absPath).store.deleteThread(absPath, threadId);
     await this.refreshViews();
   }
 
@@ -744,7 +731,7 @@ export default class MarkReviewObsidianPlugin extends Plugin {
     if (!state) return;
     const open = state.threads.filter((t) => t.status === 'open');
     if (open.length === 0) {
-      new Notice('MarkReview: No open comments to copy.');
+      new Notice('Sideink: No open comments to copy.');
       return;
     }
     const text = open
@@ -753,14 +740,16 @@ export default class MarkReviewObsidianPlugin extends Plugin {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text);
     }
-    new Notice(`MarkReview: Copied ${open.length} open comment(s) for AI.`);
+    new Notice(`Sideink: Copied ${open.length} open comment(s) for AI.`);
   }
 
   async migrateActiveLegacy(): Promise<void> {
     const file = this.app.workspace.getActiveFile();
     if (!file) return;
-    const res = this.getStore().migrateLegacyMdReview(this.getAbsPath(file));
-    new Notice(`MarkReview: Migrated ${res.migratedThreads} thread(s) into ${this.settings.sidecarDir}/ v2.`);
+    const absPath = this.getAbsPath(file);
+    const { store } = this.getStoreForFile(absPath);
+    const res = store.migrateLegacyMdReview(absPath);
+    new Notice(`Sideink: Migrated ${res.migratedThreads} thread(s) into ${store.sidecarDirName}/.`);
     await this.refreshViews();
   }
 }

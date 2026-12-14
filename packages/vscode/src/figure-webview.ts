@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as vscode from 'vscode';
-import type { CommentCategory, MarkReviewProtocolStore, ReviewThreadV2 } from '../../core/src/index.js';
+import type { CommentCategory, ReviewThreadV2, SideinkProtocolStore } from '../../core/src/index.js';
 import { rasterizeVectorPdfFigure } from './pdf-rasterizer.js';
 
 export interface OpenFigureAnnotatorArgs {
@@ -12,7 +12,8 @@ export interface OpenFigureAnnotatorArgs {
   lineHint: number;
   sectionPath: string;
   defaultAuthor: string;
-  store: MarkReviewProtocolStore;
+  page?: number;
+  store: SideinkProtocolStore;
   existingThreads: ReviewThreadV2[];
   onSaved: () => void;
 }
@@ -35,27 +36,26 @@ function getImageMime(ext: string): string {
   }
 }
 
-/**
- * On-demand ultra-light Figure Box Annotator Webview:
- * - Zero CM6, zero framework runtime, strict CSP nonce
- * - Supports PNG/JPG/WebP/SVG AND lazy-rasterized `.pdf` LaTeX vector figures
- * - Disposed completely on close (0 idle RAM!)
- */
 export async function openFigureAnnotatorWebview(args: OpenFigureAnnotatorArgs): Promise<void> {
   let displayAbsPath = args.resolvedImageAbsPath;
   let rasterNote = '';
 
   if (path.extname(displayAbsPath).toLowerCase() === '.pdf') {
+    if (!vscode.workspace.isTrusted) {
+      void vscode.window.showWarningMessage('Sideink: Trust this workspace to run local PDF figure rasterizers.');
+      return;
+    }
+    const page = args.page || 1;
     const rast = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: `MarkReview: Rendering vector PDF ${path.basename(displayAbsPath)}...` },
-      () => rasterizeVectorPdfFigure(displayAbsPath, args.store),
+      { location: vscode.ProgressLocation.Notification, title: `Sideink: Rendering vector PDF ${path.basename(displayAbsPath)} (p.${page})...` },
+      () => rasterizeVectorPdfFigure(displayAbsPath, args.store, page),
     );
     if (!rast.ok || !rast.pngAbsPath) {
       void vscode.window.showWarningMessage(rast.error || 'Unable to rasterize PDF figure.');
       return;
     }
     displayAbsPath = rast.pngAbsPath;
-    rasterNote = `PDF rasterized via ${rast.toolUsed}`;
+    rasterNote = `PDF p.${page} via ${rast.toolUsed}`;
   }
 
   const bytes = fs.readFileSync(displayAbsPath);
@@ -64,8 +64,8 @@ export async function openFigureAnnotatorWebview(args: OpenFigureAnnotatorArgs):
   const hashInfo = args.store.computeImageHashFast(args.resolvedImageAbsPath);
 
   const panel = vscode.window.createWebviewPanel(
-    'markreview.figureAnnotator',
-    `Annotate: ${path.basename(args.rawSrc)}`,
+    'sideink.figureAnnotator',
+    `Sideink Annotate: ${path.basename(args.rawSrc)}`,
     vscode.ViewColumn.Beside,
     { enableScripts: true, retainContextWhenHidden: false },
   );
@@ -87,6 +87,7 @@ export async function openFigureAnnotatorWebview(args: OpenFigureAnnotatorArgs):
     dataUri,
     rawSrc: args.rawSrc,
     rasterNote,
+    sidecarDirName: args.store.sidecarDirName,
     defaultAuthor: args.defaultAuthor,
     existingBoxesJson: JSON.stringify(existingBoxes),
   });
@@ -121,6 +122,7 @@ export async function openFigureAnnotatorWebview(args: OpenFigureAnnotatorArgs):
           y,
           w,
           h,
+          ...(args.page ? { page: args.page } : {}),
           naturalWidth: msg.naturalWidth,
           naturalHeight: msg.naturalHeight,
           imageSha256: hashInfo?.sha256,
@@ -150,7 +152,7 @@ export async function openFigureAnnotatorWebview(args: OpenFigureAnnotatorArgs):
       }
 
       args.onSaved();
-      void vscode.window.showInformationMessage(`Saved figure annotation on ${path.basename(args.rawSrc)}`);
+      void vscode.window.showInformationMessage(`Sideink: Saved figure annotation on ${path.basename(args.rawSrc)}`);
       panel.dispose();
     }
   });
@@ -165,10 +167,11 @@ function buildFigureWebviewHtml(params: {
   dataUri: string;
   rawSrc: string;
   rasterNote: string;
+  sidecarDirName: string;
   defaultAuthor: string;
   existingBoxesJson: string;
 }): string {
-  const { nonce, dataUri, rawSrc, rasterNote, defaultAuthor, existingBoxesJson } = params;
+  const { nonce, dataUri, rawSrc, rasterNote, sidecarDirName, defaultAuthor, existingBoxesJson } = params;
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -221,7 +224,7 @@ function buildFigureWebviewHtml(params: {
       </div>
     </div>
     <aside>
-      <div class="hint">Drag a rectangle (or click to drop a pin) on the figure. A boxed PNG snapshot is saved automatically into <code>.markreview/local/annotated/</code> without altering your original figure.</div>
+      <div class="hint">Drag a rectangle (or click to drop a pin) on the figure. A boxed PNG snapshot is saved cleanly into <code>${escapeHtml(sidecarDirName)}/local/annotated/</code> without altering your original figure.</div>
       <div>
         <label>Reviewer</label>
         <input id="authorInput" value="${escapeHtml(defaultAuthor)}" />
@@ -306,7 +309,7 @@ function buildFigureWebviewHtml(params: {
     }
 
     function renderDraft() {
-      draftOverlay.innerHTML = '';
+      draftOverlay.textContent = '';
       if (!draft) return;
       const el = document.createElement('div');
       if (draft.shape === 'point') {

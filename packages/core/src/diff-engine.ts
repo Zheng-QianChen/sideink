@@ -1,6 +1,7 @@
 import { diffArrays, diffLines } from 'diff';
 import type {
   DocumentFormat,
+  MinimalEditRange,
   ResolvedAnchorResult,
   ReviewThreadV2,
   RevisionHunkV3,
@@ -16,12 +17,15 @@ export interface RejectMergeResult {
   ok: boolean;
   conflict: boolean;
   newDoc: string;
+  minimalEdit?: MinimalEditRange;
   reason?: string;
   humanEditedSlice?: string;
 }
 
 const CJK_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/;
 const DELIM_RE = /^[\s\u3000，。！？；：、（）【】《》“”‘’,.!?;:()\[\]{}"'<>\/\\|+-=*_~`^@#$%&]+$/;
+const MAX_ATOMIC_CMD_LEN = 256;
+const MAX_INLINE_MATH_LEN = 128;
 
 function countLinesUpTo(text: string, offset: number): number {
   let line = 1;
@@ -42,11 +46,35 @@ function stableShortHash(str: string): string {
 }
 
 /**
- * Academic Markdown + LaTeX tokenizer:
- * - Preserves LaTeX citations/refs/labels (`\cite{...}`, `\citep[...]{...}`, `\ref{...}`, `\eqref{...}`, `\label{...}`) as atomic tokens
- * - Preserves LaTeX commands (`\alpha`, `\textbf`, `\\`) as atomic tokens
- * - Preserves Pandoc citations (`[@key]`), inline `$...$` short formulas, currency (`$50-$100`), decimals (`3.14`), and ASCII words
- * - Splits CJK characters individually while keeping runs clean for boundary alignment
+ * Computes the minimal single-range replacement (`start`, `end`, `insert`) turning `oldText` into `newText`.
+ * Used by VS Code / Obsidian WorkspaceEdit so rejecting a hunk NEVER replaces the whole document or jumps cursor/folds!
+ */
+export function computeMinimalEditRange(oldText: string, newText: string): MinimalEditRange | null {
+  if (oldText === newText) return null;
+  const minLen = Math.min(oldText.length, newText.length);
+  let prefix = 0;
+  while (prefix < minLen && oldText.charCodeAt(prefix) === newText.charCodeAt(prefix)) {
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    oldText.charCodeAt(oldText.length - 1 - suffix) === newText.charCodeAt(newText.length - 1 - suffix)
+  ) {
+    suffix++;
+  }
+  return {
+    start: prefix,
+    end: oldText.length - suffix,
+    insert: newText.slice(prefix, newText.length - suffix),
+  };
+}
+
+/**
+ * Fail-safe Academic Markdown + LaTeX tokenizer (P0-4):
+ * - Protects `\cite`/`\citep`/`\citet`/`\parencite`/`\textcite`/`\autocite`/`\ref`/`\eqref`/`\autoref`/`\cref`/`\Cref`/`\pageref`/`\label`
+ * - Enforces strict length/newline bounds so unclosed `$5` or missing `}` NEVER swallows subsequent paragraphs!
+ * - Preserves currency (`$50-$100`), Pandoc `[@key]`, decimals, ASCII words, and CJK characters cleanly.
  */
 export function tokenizeAcademicV3(text: string, format: DocumentFormat = 'markdown'): string[] {
   const tokens: string[] = [];
@@ -56,7 +84,7 @@ export function tokenizeAcademicV3(text: string, format: DocumentFormat = 'markd
   while (i < n) {
     const ch = text[i];
 
-    // Newlines as distinct tokens
+    // Newlines
     if (ch === '\r') {
       if (text[i + 1] === '\n') {
         tokens.push('\r\n');
@@ -82,17 +110,18 @@ export function tokenizeAcademicV3(text: string, format: DocumentFormat = 'markd
       continue;
     }
 
-    // LaTeX atomic commands: \cite[...]{...}, \ref{...}, \eqref{...}, \label{...}, \cmd
+    // LaTeX atomic commands (bounded slice so unclosed brace is strictly fail-safe!)
     if (ch === '\\') {
-      const atomicRef = text
-        .slice(i)
-        .match(/^\\(?:cite[a-z*]*|parencite|textcite|autocite|ref|eqref|autoref|cref|Cref|pageref|label)\*?(?:\[[^\]]*\]){0,2}\{[^}\n]*\}/);
+      const slice = text.slice(i, Math.min(n, i + MAX_ATOMIC_CMD_LEN));
+      const atomicRef = slice.match(
+        /^\\(?:cite[a-z*]*|parencite|textcite|autocite|footcite|ref|eqref|autoref|cref|Cref|pageref|label)\*?(?:\[[^\]\r\n]{0,80}\]){0,2}\{[^}\r\n]{1,160}\}/,
+      );
       if (atomicRef) {
         tokens.push(atomicRef[0]);
         i += atomicRef[0].length;
         continue;
       }
-      const cmdMatch = text.slice(i).match(/^\\(?:[A-Za-z@]+\*?|[^A-Za-z@\s])/);
+      const cmdMatch = slice.match(/^\\(?:[A-Za-z@]+\*?|[^A-Za-z@\s])/);
       if (cmdMatch) {
         tokens.push(cmdMatch[0]);
         i += cmdMatch[0].length;
@@ -100,43 +129,46 @@ export function tokenizeAcademicV3(text: string, format: DocumentFormat = 'markd
       }
     }
 
-    // LaTeX comment line prefix `%` stays atomic with its marker
+    // LaTeX comment prefix `%`
     if (format === 'latex' && ch === '%') {
       tokens.push('%');
       i++;
       continue;
     }
 
-    // Currency like $50 or $50-$100
+    // Currency `$50` / `$50-$100` vs fail-safe bounded inline math `$x_i$`
     if (ch === '$') {
-      const curr = text.slice(i).match(/^\$\d+(?:[.,]\d+)?(?:\s*[-–—]\s*\$\d+(?:[.,]\d+)?)?/);
+      const slice = text.slice(i, Math.min(n, i + MAX_INLINE_MATH_LEN + 2));
+      const curr = slice.match(/^\$\d+(?:[.,]\d+)?(?:\s*[-–—]\s*\$\d+(?:[.,]\d+)?)?/);
       if (curr) {
         tokens.push(curr[0]);
         i += curr[0].length;
         continue;
       }
-      // Short atomic inline math `$x_i$` (up to 64 chars without newline)
-      if (text[i + 1] && text[i + 1] !== '$' && text[i + 1] !== ' ' && text[i + 1] !== '\n') {
+      // Fail-safe inline math: must close within MAX_INLINE_MATH_LEN on the SAME line without trailing space
+      if (text[i + 1] && text[i + 1] !== '$' && text[i + 1] !== ' ' && text[i + 1] !== '\n' && text[i + 1] !== '\r') {
         let j = i + 1;
-        while (j < n && j - i <= 64 && text[j] !== '\n') {
+        const lim = Math.min(n, i + MAX_INLINE_MATH_LEN);
+        let closed = false;
+        while (j < lim && text[j] !== '\n' && text[j] !== '\r') {
           if (text[j] === '$' && text[j - 1] !== '\\') {
             if (text[j - 1] !== ' ') {
               tokens.push(text.slice(i, j + 1));
               i = j + 1;
-              j = -1;
+              closed = true;
             }
             break;
           }
           j++;
         }
-        if (j === -1) continue;
+        if (closed) continue;
       }
     }
 
     // Pandoc citation [@key1; @key2]
     if (ch === '[' && text[i + 1] === '@') {
       const end = text.indexOf(']', i + 2);
-      if (end !== -1 && end - i <= 96 && !text.slice(i, end).includes('\n')) {
+      if (end !== -1 && end - i <= 128 && !/[\r\n]/.test(text.slice(i, end))) {
         tokens.push(text.slice(i, end + 1));
         i = end + 1;
         continue;
@@ -147,7 +179,6 @@ export function tokenizeAcademicV3(text: string, format: DocumentFormat = 'markd
     if (/[A-Za-z0-9]/.test(ch)) {
       let j = i + 1;
       while (j < n && /[A-Za-z0-9_.\-']/.test(text[j])) {
-        // Don't swallow trailing punctuation like `end.`
         if ((text[j] === '.' || text[j] === '-' || text[j] === "'") && (j + 1 >= n || !/[A-Za-z0-9]/.test(text[j + 1]))) {
           break;
         }
@@ -168,8 +199,70 @@ export function tokenizeAcademicV3(text: string, format: DocumentFormat = 'markd
 
 interface NormalizedWrapView {
   text: string;
-  /** Maps each char index k in normalized `text` to original raw offset `rawOffsets[k]`, plus sentinel `rawOffsets[text.length] = raw.length`. */
+  /** Maps each char index k in normalized `text` to exact UTF-16 offset in the ORIGINAL raw string (CRLF-safe!). */
   rawOffsets: number[];
+}
+
+interface RawLineSlice {
+  /** Line content strictly WITHOUT trailing `\r` or `\n` */
+  body: string;
+  /** Exact UTF-16 start offset in raw text */
+  bodyStart: number;
+  /** Trailing line ending (`'\r\n'`, `'\n'`, `'\r'`, or `''` on EOF) */
+  eol: string;
+  /** Exact UTF-16 offset where `eol` starts */
+  eolStart: number;
+}
+
+function splitLinesPreserveOffsets(raw: string): RawLineSlice[] {
+  const slices: RawLineSlice[] = [];
+  let start = 0;
+  let i = 0;
+  const n = raw.length;
+  while (i < n) {
+    const ch = raw.charCodeAt(i);
+    if (ch === 13 || ch === 10) {
+      const eolLen = ch === 13 && i + 1 < n && raw.charCodeAt(i + 1) === 10 ? 2 : 1;
+      slices.push({
+        body: raw.slice(start, i),
+        bodyStart: start,
+        eol: raw.slice(i, i + eolLen),
+        eolStart: i,
+      });
+      i += eolLen;
+      start = i;
+    } else {
+      i++;
+    }
+  }
+  if (start <= n) {
+    slices.push({
+      body: raw.slice(start, n),
+      bodyStart: start,
+      eol: '',
+      eolStart: n,
+    });
+  }
+  return slices;
+}
+
+function endsWithUnescapedPercent(line: string): boolean {
+  const trimmed = line.trimEnd();
+  if (!trimmed.endsWith('%')) return false;
+  let bs = 0;
+  for (let i = trimmed.length - 2; i >= 0 && trimmed[i] === '\\'; i--) bs++;
+  return bs % 2 === 0;
+}
+
+function hasUnescapedPercentComment(line: string): boolean {
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === '%') {
+      let bs = 0;
+      for (let k = i - 1; k >= 0 && line[k] === '\\'; k--) bs++;
+      if (bs % 2 === 0) return true;
+    }
+  }
+  return false;
 }
 
 function isHardLineBoundary(line: string, format: DocumentFormat): boolean {
@@ -181,78 +274,128 @@ function isHardLineBoundary(line: string, format: DocumentFormat): boolean {
       return true;
     }
     if (/\\\\\s*$/.test(s)) return true;
+    // Lines with mid-line `% comment` cannot safely fold into the next line
+    if (hasUnescapedPercentComment(line) && !endsWithUnescapedPercent(line)) return true;
     return false;
   }
-  // Markdown structural lines
+  // Markdown hard breaks (two trailing spaces or trailing `\`) & structural lines
+  if (/ {2,}$/.test(line) || /\\$/.test(line)) return true;
   if (/^(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s?|```|~~~|\$\$|\||---\s*$|\*\*\*\s*$)/.test(s)) {
     return true;
   }
   return false;
 }
 
+const LATEX_RAW_ENV_BEGIN_RE = /\\begin\{(?:verbatim|lstlisting|minted|tabular\*?|tabularx|longtable|equation\*?|align\*?|gather\*?|multline\*?|eqnarray\*?)\}/;
+const LATEX_RAW_ENV_END_RE = /\\end\{(?:verbatim|lstlisting|minted|tabular\*?|tabularx|longtable|equation\*?|align\*?|gather\*?|multline\*?|eqnarray\*?)\}/;
+
 /**
- * Normalizes soft-wrapped intra-paragraph line breaks (`\n` -> ` `) while tracking exact raw character offsets.
- * Preserves blank lines, headings, list items, tables, LaTeX commands, comments, and `\\` line breaks verbatim!
+ * CRLF Offset-Safe Soft-Wrap Normalizer (P0-4):
+ * - Strips `\r\n` cleanly inside the comparison view with ZERO stray `\r`
+ * - Maps EVERY normalized character index back to its exact UTF-16 offset in the original CRLF/LF string!
+ * - Preserves verbatim/tabular/align/code/table/hard-break boundaries and LaTeX `%` line-end continuations (`foo%\nbar` -> `foobar`).
  */
 export function buildSoftWrapView(raw: string, format: DocumentFormat): NormalizedWrapView {
-  const lines = raw.split('\n');
+  const lines = splitLinesPreserveOffsets(raw);
   const outChars: string[] = [];
   const rawOffsets: number[] = [];
 
-  let cursor = 0;
   let inFencedCode = false;
-  let inLatexVerbatim = false;
+  let latexRawEnvDepth = 0;
 
   for (let idx = 0; idx < lines.length; idx++) {
-    const line = lines[idx];
-    const trimmed = line.trim();
+    const cur = lines[idx];
+    const body = cur.body;
+    const trimmed = body.trim();
 
     if (format === 'markdown' && /^(?:```|~~~)/.test(trimmed)) {
       inFencedCode = !inFencedCode;
     }
-    if (format === 'latex' && /\\begin\{(?:verbatim|lstlisting|minted|equation\*?|align\*?|gather\*?)\}/.test(trimmed)) {
-      inLatexVerbatim = true;
+    if (format === 'latex' && LATEX_RAW_ENV_BEGIN_RE.test(trimmed)) {
+      latexRawEnvDepth++;
     }
 
-    for (let k = 0; k < line.length; k++) {
-      outChars.push(line[k]);
-      rawOffsets.push(cursor + k);
+    const latexJoinPercent =
+      format === 'latex' &&
+      latexRawEnvDepth === 0 &&
+      idx < lines.length - 1 &&
+      endsWithUnescapedPercent(body) &&
+      !trimmed.startsWith('%');
+
+    // Emit line body chars (excluding trailing `%` when doing LaTeX `foo%\nbar` continuation)
+    const emitEnd = latexJoinPercent ? body.trimEnd().length - 1 : body.length;
+    for (let k = 0; k < emitEnd; k++) {
+      outChars.push(body[k]);
+      rawOffsets.push(cur.bodyStart + k);
     }
-    cursor += line.length;
 
-    if (idx < lines.length - 1) {
-      const nextLine = lines[idx + 1];
-      const nextTrim = nextLine.trim();
-      const canSoftJoin =
-        !inFencedCode &&
-        !inLatexVerbatim &&
-        trimmed.length > 0 &&
-        nextTrim.length > 0 &&
-        !isHardLineBoundary(line, format) &&
-        !isHardLineBoundary(nextLine, format);
+    if (cur.eol) {
+      if (latexJoinPercent) {
+        // LaTeX `%` at end of line swallows newline + leading whitespace on next line without inserting space
+      } else if (idx < lines.length - 1) {
+        const nextLine = lines[idx + 1];
+        const nextTrim = nextLine.body.trim();
+        const canSoftJoin =
+          !inFencedCode &&
+          latexRawEnvDepth === 0 &&
+          trimmed.length > 0 &&
+          nextTrim.length > 0 &&
+          !isHardLineBoundary(body, format) &&
+          !isHardLineBoundary(nextLine.body, format);
 
-      if (canSoftJoin) {
-        // CJK-to-CJK wrap joins without adding a spurious space; Latin/mixed wrap folds `\n` -> `' '`
-        const prevLast = trimmed[trimmed.length - 1];
-        const nextFirst = nextTrim[0];
-        if (CJK_RE.test(prevLast) && CJK_RE.test(nextFirst)) {
-          // Skip emitting newline char (preserve exact offset jump)
+        if (canSoftJoin) {
+          const prevLast = trimmed[trimmed.length - 1];
+          const nextFirst = nextTrim[0];
+          if (CJK_RE.test(prevLast) && CJK_RE.test(nextFirst)) {
+            // CJK-to-CJK wrap joins without injecting a space
+          } else {
+            outChars.push(' ');
+            rawOffsets.push(cur.eolStart);
+          }
         } else {
-          outChars.push(' ');
-          rawOffsets.push(cursor);
+          outChars.push('\n');
+          rawOffsets.push(cur.eolStart);
         }
       } else {
         outChars.push('\n');
-        rawOffsets.push(cursor);
+        rawOffsets.push(cur.eolStart);
       }
-      cursor += 1; // '\n'
     }
 
-    if (format === 'latex' && /\\end\{(?:verbatim|lstlisting|minted|equation\*?|align\*?|gather\*?)\}/.test(trimmed)) {
-      inLatexVerbatim = false;
+    if (format === 'latex' && LATEX_RAW_ENV_END_RE.test(trimmed) && latexRawEnvDepth > 0) {
+      latexRawEnvDepth--;
     }
   }
 
+  rawOffsets.push(raw.length);
+  return { text: outChars.join(''), rawOffsets };
+}
+
+/**
+ * Builds a CRLF-normalized view WITHOUT soft-wrap folding (still preserves exact UTF-16 raw offsets!).
+ */
+function buildLfNormalizedView(raw: string): NormalizedWrapView {
+  if (!raw.includes('\r')) {
+    return {
+      text: raw,
+      rawOffsets: Array.from({ length: raw.length + 1 }, (_, i) => i),
+    };
+  }
+  const outChars: string[] = [];
+  const rawOffsets: number[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (raw.charCodeAt(i) === 13 && i + 1 < raw.length && raw.charCodeAt(i + 1) === 10) {
+      outChars.push('\n');
+      rawOffsets.push(i);
+      i++; // skip \n
+    } else if (raw.charCodeAt(i) === 13) {
+      outChars.push('\n');
+      rawOffsets.push(i);
+    } else {
+      outChars.push(raw[i]);
+      rawOffsets.push(i);
+    }
+  }
   rawOffsets.push(raw.length);
   return { text: outChars.join(''), rawOffsets };
 }
@@ -274,7 +417,6 @@ function slideSpuriousMatches(ops: TokenOp[]): TokenOp[] {
       const next = out[i + 1];
       if (cur.kind !== 'eq' || prev.kind === 'eq' || next.kind === 'eq') continue;
       const curStr = cur.tokens.join('');
-      // Tiny accidental 1-2 char CJK/punctuation match stuck inside a single substitution
       if (curStr.length <= 2 && prev.kind !== next.kind && (CJK_RE.test(curStr) || DELIM_RE.test(curStr))) {
         const prevLen = prev.tokens.join('').length;
         const nextLen = next.tokens.join('').length;
@@ -285,7 +427,6 @@ function slideSpuriousMatches(ops: TokenOp[]): TokenOp[] {
         }
       }
     }
-    // Merge adjacent identical kinds
     for (let i = 0; i + 1 < out.length; ) {
       if (out[i].kind === out[i + 1].kind) {
         out[i].tokens.push(...out[i + 1].tokens);
@@ -305,7 +446,6 @@ function alignEditsToBoundaries(ops: TokenOp[]): TokenOp[] {
     const cur = out[i];
     const next = out[i + 1];
     if (cur.kind === 'eq' || prev.kind !== 'eq' || next.kind !== 'eq') continue;
-    // Slide edit rightward when `cur` starts with the same token as `next` starts with (cleaner word/clause boundaries!)
     while (cur.tokens.length > 0 && next.tokens.length > 0 && cur.tokens[0] === next.tokens[0]) {
       const tok = cur.tokens.shift()!;
       prev.tokens.push(tok);
@@ -316,9 +456,11 @@ function alignEditsToBoundaries(ops: TokenOp[]): TokenOp[] {
 }
 
 /**
- * Academic Diff Engine v3:
- * Supports both `.md` and `.tex`, optional soft-wrap normalization (mapped back to exact raw offsets!),
- * atomic LaTeX `\cite`/`\ref`/`\label` & `$...$` protection, and deterministic content-based hunk IDs.
+ * Academic Diff Engine v3 (Sideink Core):
+ * - Fast O(n) common prefix/suffix trimming before diffLines (massive speedup on 50k-word typing!)
+ * - CRLF offset-safe mapping back to original raw UTF-16 offsets
+ * - Soft-wrap normalization for `.tex` & hard-wrapped `.md` (preserving verbatim/tabular/code/hard breaks)
+ * - Fail-safe LaTeX tokenizer protecting `\cite`/`\citep`/`\cref`/`\eqref`/`\label` & bounded `$...$`
  */
 export function computeRevisionsV3(
   rawOld: string,
@@ -331,18 +473,41 @@ export function computeRevisionsV3(
 
   const oldView: NormalizedWrapView = useSoftWrap
     ? buildSoftWrapView(rawOld, format)
-    : { text: rawOld, rawOffsets: Array.from({ length: rawOld.length + 1 }, (_, i) => i) };
+    : buildLfNormalizedView(rawOld);
   const newView: NormalizedWrapView = useSoftWrap
     ? buildSoftWrapView(rawNew, format)
-    : { text: rawNew, rawOffsets: Array.from({ length: rawNew.length + 1 }, (_, i) => i) };
+    : buildLfNormalizedView(rawNew);
 
   if (oldView.text === newView.text) return [];
 
-  const lineParts = diffLines(oldView.text, newView.text);
+  // O(n) line-aligned common prefix/suffix trim so 50k-word edits only diff the changed middle window!
+  const oldStr = oldView.text;
+  const newStr = newView.text;
+  const minLen = Math.min(oldStr.length, newStr.length);
+  let pre = 0;
+  while (pre < minLen && oldStr.charCodeAt(pre) === newStr.charCodeAt(pre)) pre++;
+  // Snap prefix back to start of line so line diffs stay intact
+  while (pre > 0 && oldStr.charCodeAt(pre - 1) !== 10) pre--;
+
+  let suf = 0;
+  const maxSuf = minLen - pre;
+  while (
+    suf < maxSuf &&
+    oldStr.charCodeAt(oldStr.length - 1 - suf) === newStr.charCodeAt(newStr.length - 1 - suf)
+  ) {
+    suf++;
+  }
+  // Snap suffix forward to next newline boundary
+  while (suf > 0 && oldStr.charCodeAt(oldStr.length - suf) !== 10) suf--;
+
+  const oldMid = oldStr.slice(pre, oldStr.length - suf);
+  const newMid = newStr.slice(pre, newStr.length - suf);
+
+  const lineParts = diffLines(oldMid, newMid);
   const rawHunks: Array<{ oldStart: number; oldEnd: number; newStart: number; newEnd: number }> = [];
 
-  let oldCursor = 0;
-  let newCursor = 0;
+  let oldCursor = pre;
+  let newCursor = pre;
   let i = 0;
 
   while (i < lineParts.length) {
@@ -399,7 +564,6 @@ export function computeRevisionsV3(
           else subNew += len;
           j++;
         }
-        // Bridge 1-token whitespace gap inside a replacement
         while (
           j + 1 < cleanOps.length &&
           cleanOps[j].kind === 'eq' &&
@@ -431,7 +595,6 @@ export function computeRevisionsV3(
     }
   }
 
-  // Map normalized offsets back to exact raw source offsets and build RevisionHunkV3 list
   const hunks: RevisionHunkV3[] = [];
   const seenIds = new Map<string, number>();
 
@@ -470,29 +633,14 @@ export function computeRevisionsV3(
   return hunks;
 }
 
-/**
- * Accept a single hunk: updates ONLY the baseline snapshot so this hunk disappears cleanly.
- */
 export function acceptHunkOnBaseline(baseline: string, hunk: RevisionHunkV3): string {
   return baseline.slice(0, hunk.oldStart) + hunk.newText + baseline.slice(hunk.oldEnd);
 }
 
 /**
- * Option C `diff3` Human-Edit-Preserving Hunk Reject:
- * Given:
- *   - `baseline` (B): original draft before AI edits
- *   - `aiCheckpoint` (A): snapshot right after AI wrote its edit (if null, uses `currentDoc`)
- *   - `currentDoc` (C): live document that may contain subsequent human edits
- *   - `hunk`: the target hunk computed between B and A (or B and C)
- *
- * Behavior:
- *   1. Fast path: if `currentDoc` still matches `hunk.newText` at `hunk.newStart..hunk.newEnd`, reverts cleanly.
- *   2. Shifted path: if human edited text *elsewhere* in the document (above/below/neighboring words),
- *      computes `diff(A, C)` to relocate `hunk.newStart..hunk.newEnd` accurately in `C` and checks whether
- *      human touched the interior of the hunk:
- *      - If untouched by human -> cleanly reverts ONLY the AI hunk while preserving 100% of human edits!
- *      - If human directly modified words inside this hunk -> returns `{ ok: false, conflict: true }` instead
- *        of silently clobbering the user's manual edits!
+ * Option C `diff3` Human-Edit-Preserving Hunk Reject (P0-3):
+ * Always returns `minimalEdit` (`{ start, end, insert }`) so editors apply ONLY the exact hunk range
+ * without replacing the entire document or clobbering concurrent human edits!
  */
 export function rejectHunkWithMerge(
   baseline: string,
@@ -502,35 +650,33 @@ export function rejectHunkWithMerge(
 ): RejectMergeResult {
   const refAfter = aiCheckpoint ?? currentDoc;
 
-  // Fast path: currentDoc === refAfter or exact slice matches with matching surrounding context
+  // Fast path: exact match at hunk range with surrounding context intact
   if (
     currentDoc.slice(hunk.newStart, hunk.newEnd) === hunk.newText &&
     (hunk.contextBefore.length === 0 ||
       currentDoc.slice(Math.max(0, hunk.newStart - hunk.contextBefore.length), hunk.newStart) === hunk.contextBefore)
   ) {
+    const newDoc = currentDoc.slice(0, hunk.newStart) + hunk.oldText + currentDoc.slice(hunk.newEnd);
     return {
       ok: true,
       conflict: false,
-      newDoc: currentDoc.slice(0, hunk.newStart) + hunk.oldText + currentDoc.slice(hunk.newEnd),
+      newDoc,
+      minimalEdit: { start: hunk.newStart, end: hunk.newEnd, insert: hunk.oldText },
     };
   }
 
-  // 3-way offset projection from aiCheckpoint (A) -> currentDoc (C)
+  // 3-way projection from aiCheckpoint (A) -> currentDoc (C)
   const humanHunks = computeRevisionsV3(refAfter, currentDoc, { softWrap: false });
 
-  // Detect overlap between human edits (A -> C) and the target AI hunk range [hunk.newStart, hunk.newEnd]
   let delta = 0;
   for (const hh of humanHunks) {
-    // Purely before target hunk -> shift target offset
     if (hh.oldEnd <= hunk.newStart && (hh.oldEnd < hunk.newStart || hh.oldStart < hunk.newStart)) {
       delta += hh.newText.length - hh.oldText.length;
       continue;
     }
-    // Purely after target hunk -> no effect on target range
     if (hh.oldStart >= hunk.newEnd && (hh.oldStart > hunk.newEnd || hh.oldEnd > hunk.newEnd)) {
       continue;
     }
-    // Overlap detected! Human directly edited inside or immediately across this AI hunk.
     const mappedStart = Math.max(0, Math.min(currentDoc.length, hunk.newStart + delta));
     const mappedEnd = Math.max(mappedStart, Math.min(currentDoc.length, hunk.newEnd + delta + (hh.newText.length - hh.oldText.length)));
     return {
@@ -549,14 +695,15 @@ export function rejectHunkWithMerge(
     shiftedEnd <= currentDoc.length &&
     currentDoc.slice(shiftedStart, shiftedEnd) === hunk.newText
   ) {
+    const newDoc = currentDoc.slice(0, shiftedStart) + hunk.oldText + currentDoc.slice(shiftedEnd);
     return {
       ok: true,
       conflict: false,
-      newDoc: currentDoc.slice(0, shiftedStart) + hunk.oldText + currentDoc.slice(shiftedEnd),
+      newDoc,
+      minimalEdit: { start: shiftedStart, end: shiftedEnd, insert: hunk.oldText },
     };
   }
 
-  // Fallback check: baseline sanity if refAfter drifted
   if (baseline === currentDoc) {
     return { ok: true, conflict: false, newDoc: currentDoc };
   }
@@ -584,7 +731,6 @@ export function imageRefsMatchSafe(a: string, b: string): boolean {
   const nb = normalizeImageRef(b);
   if (!na || !nb) return false;
   if (na === nb) return true;
-  // Also match LaTeX omitted extension (`figures/fig1` === `figures/fig1.pdf`)
   const stripExt = (s: string) => s.replace(/\.(?:png|jpe?g|gif|webp|svg|pdf|eps|bmp)$/i, '');
   if (stripExt(na) === stripExt(nb)) return true;
   if (!na.includes('/') || !nb.includes('/')) {
@@ -608,25 +754,18 @@ function lineOffset(text: string, oneBasedLine: number): number {
 }
 
 /**
- * 4-Tier Anti-Drift Anchor Resolver for BOTH Markdown (.md) and LaTeX (.tex):
- * - Tier 0: Figure line matching `![...](src)`, `![[src]]`, `<img src=...>`, OR `\includegraphics[...]{src}`
- * - Tier 1: Exact quote + prefix/suffix context scoring
- * - Tier 2: Whitespace/soft-wrap normalized quote match
- * - Tier 3: Deleted-text tombstone pinning via prefix/suffix recovery & baseline-to-current hunk projection
- * - Tier 4: Line-hint fallback
+ * 4-Tier Anti-Drift Anchor Resolver for BOTH Markdown (.md) and LaTeX (.tex) (CRLF-safe!).
  */
 export function resolveThreadAnchor(
   docText: string,
   thread: Pick<ReviewThreadV2, 'anchor' | 'quote' | 'lineHint'>,
   revisions: RevisionHunkV3[] = [],
 ): ResolvedAnchorResult {
-  // Tier 0: Figure anchor
   if (thread.anchor.kind === 'figure') {
     const targetSrc = thread.anchor.src;
-    const lines = docText.split('\n');
-    let offset = 0;
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
+    const slices = splitLinesPreserveOffsets(docText);
+    for (let i = 0; i < slices.length; i++) {
+      const line = slices[i].body;
       const matches = [
         line.match(/!\[[^\]]*\]\((?:<([^>\n]+)>|([^\n)]+?))(?:\s+["'][^"']*["'])?\)/),
         line.match(/!\[\[([^\]|\n]+?)(?:\|[^\]]*)?\]\]/),
@@ -637,8 +776,8 @@ export function resolveThreadAnchor(
         const candidate = (m?.[1] || m?.[2] || '').trim();
         if (candidate && imageRefsMatchSafe(candidate, targetSrc)) {
           return {
-            from: offset,
-            to: offset + line.length,
+            from: slices[i].bodyStart,
+            to: slices[i].bodyStart + line.length,
             line: i + 1,
             tier: 'figure-line',
             deleted: false,
@@ -646,7 +785,6 @@ export function resolveThreadAnchor(
           };
         }
       }
-      offset += line.length + 1;
     }
     const fbOff = lineOffset(docText, Math.max(1, thread.lineHint || 1));
     return {
@@ -665,7 +803,6 @@ export function resolveThreadAnchor(
   const hint = Math.max(1, thread.anchor.lineHint || thread.lineHint || 1);
 
   if (quote) {
-    // Tier 1: Exact occurrences scored by prefix/suffix + line distance
     const hits: number[] = [];
     let from = 0;
     while (from < docText.length) {
@@ -705,7 +842,7 @@ export function resolveThreadAnchor(
       };
     }
 
-    // Tier 2: Soft-wrap / collapsed whitespace match
+    // Tier 2: Soft-wrap / CRLF collapsed whitespace match
     const normQuote = quote.replace(/\s+/g, ' ');
     if (normQuote.length >= 4) {
       const escaped = normQuote.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\s+');
@@ -722,7 +859,7 @@ export function resolveThreadAnchor(
       }
     }
 
-    // Tier 3: Deleted-text tombstone pinning via deletion hunk OR prefix/suffix surrounding anchor
+    // Tier 3: Deleted-text tombstone pinning
     for (const h of revisions) {
       if (h.oldText && h.oldText.includes(quote)) {
         const pinPos = Math.max(0, Math.min(docText.length, h.newStart));
@@ -764,7 +901,6 @@ export function resolveThreadAnchor(
     }
   }
 
-  // Tier 4: Line-hint fallback
   const fbOff = lineOffset(docText, hint);
   return {
     from: fbOff,

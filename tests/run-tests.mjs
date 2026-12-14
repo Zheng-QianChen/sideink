@@ -49,6 +49,7 @@ try {
         export * from './src/shared/diff-engine.ts';
         export * from './src/review-store.ts';
         export * from './src/export.ts';
+        export { SideinkProtocolStore } from './packages/core/src/index.ts';
       `,
       resolveDir: REPO_ROOT,
       loader: 'ts',
@@ -349,7 +350,7 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
         arguments: { filePath: mdPath, workspaceRoot: wsDir },
       });
       assert.equal(open1.result.structuredContent.needsOnboarding, true);
-      assert.ok(open1.result.content[0].text.includes('[MarkReview First-Run Onboarding]'));
+      assert.ok(open1.result.content[0].text.includes('[Sideink First-Run Onboarding]'));
       assert.equal(open1.result.structuredContent.transport, 'local-browser');
 
       // Complete onboarding via configure_md_review
@@ -388,7 +389,7 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
         arguments: { filePath: mdPath, workspaceRoot: wsDir },
       });
       assert.equal(open2.result.structuredContent.needsOnboarding, false);
-      assert.ok(!open2.result.content[0].text.includes('[MarkReview First-Run Onboarding]'));
+      assert.ok(!open2.result.content[0].text.includes('[Sideink First-Run Onboarding]'));
 
       // Loopback HTTP security assertions
       const localUrl = new URL(open1.result.structuredContent.localUrl);
@@ -445,8 +446,23 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
       assert.ok(!figAddRes.isError, 'review_add_comment with imageAnchor failed');
       const createdFigComment = figAddRes.structuredContent.comment;
       assert.ok(createdFigComment.imageAnchor?.annotatedImagePath, 'Expected annotatedImagePath');
-      const snapAbsPath = path.join(wsDir, '.md-review', createdFigComment.imageAnchor.annotatedImagePath);
-      assert.ok(fs.existsSync(snapAbsPath), 'Annotated snapshot PNG must exist on disk');
+      const snapAbsPath = path.join(wsDir, '.sideink', 'local', createdFigComment.imageAnchor.annotatedImagePath);
+      assert.ok(fs.existsSync(snapAbsPath), `Annotated snapshot PNG must exist on disk at ${snapAbsPath}`);
+      assert.equal(fs.existsSync(path.join(wsDir, '.md-review')), false, 'P0-1: unified store must never create legacy .md-review/ directory');
+
+      // P0-1 Cross-Client Single-Store Contract: comment written by VS Code/Obsidian (@sideink/core) appears immediately in MCP get_review_comments!
+      const coreStore = lib.SideinkProtocolStore.forFile(wsDir, mdPath, '.sideink').store;
+      const crossThr = coreStore.createThread(mdPath, {
+        anchor: { kind: 'text', quote: 'per run', prefix: '', suffix: '', sectionPath: 'Introduction', lineHint: 10 },
+        quote: 'per run',
+        sectionPath: 'Introduction',
+        lineHint: 10,
+        body: 'Cross-client single-store check from VS Code/Obsidian.',
+        author: 'CoAuthor',
+        authorRole: 'human',
+        category: 'question',
+        status: 'open',
+      });
 
       // Dual-track delivery in get_review_comments (structured coords + absolute snapshot path for read_file)
       const getCommentsRpc = await s.rpc('tools/call', {
@@ -454,8 +470,17 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
         arguments: { filePath: mdPath, status: 'open' },
       });
       const commentsText = getCommentsRpc.result.content[0].text;
-      assert.ok(commentsText.includes('图片锚点: "fig 1.png"') && commentsText.includes('top-right'), `get_review_comments missing Figure Anchor line:\n${commentsText}`);
-      assert.ok(commentsText.includes('标注红框快照') && commentsText.includes('read_file') && commentsText.includes(snapAbsPath), 'get_review_comments missing snapshot read_file path');
+      assert.ok(commentsText.includes('Cross-client single-store check from VS Code/Obsidian.'), 'P0-1: thread written by @sideink/core must be visible in MCP get_review_comments');
+      coreStore.deleteThread(mdPath, crossThr.id);
+
+      // P0-7: save_review_baseline refuses to overwrite pending Track Changes without force=true
+      const blockedBl = await s.rpc('tools/call', {
+        name: 'save_review_baseline',
+        arguments: { filePath: mdPath, label: 'Accidental reset' },
+      });
+      assert.equal(blockedBl.result.isError, true, 'save_review_baseline must refuse overwriting unreviewed Track Changes without force=true');
+      assert.ok(commentsText.includes('Figure anchor: "fig 1.png"') && commentsText.includes('top-right'), `get_review_comments missing Figure Anchor line:\n${commentsText}`);
+      assert.ok(commentsText.includes('Annotated snapshot') && commentsText.includes('read_file') && commentsText.includes(snapAbsPath), 'get_review_comments missing snapshot read_file path');
 
       // AI Reviewer tool add_review_comment also accepts imageAnchor
       const aiFigRpc = await s.rpc('tools/call', {
@@ -622,6 +647,17 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
       });
       assert.ok(!texProp.result.isError, texProp.result.content[0].text);
       assert.equal(texProp.result.structuredContent.status, 'pending');
+      const badProp = await s.rpc('tools/call', {
+        name: 'propose_edit',
+        arguments: {
+          filePath: texFile,
+          oldText: 'nonexistent anchor snippet',
+          newText: 'replacement',
+          rationale: 'Should fail cleanly',
+          workspaceRoot: texDir,
+        },
+      });
+      assert.equal(badProp.result.isError, true, 'propose_edit must reject non-matching oldText');
       assert.equal(fs.readFileSync(texFile, 'utf8'), '\\section{Intro}\nOriginal claim in LaTeX.\n', 'propose_edit must keep source .tex untouched');
 
       console.log('[PASS] 3a. Codex/DSH mode (8-tool gating, AI Commenter role, .tex Protocol v2, propose_edit, onboarding, loopback security)');
@@ -684,14 +720,14 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
       const resp = await fetch(demoUrl);
       assert.equal(resp.status, 200, 'Expected HTTP 200 from --demo server');
       const html = await resp.text();
-      assert.ok(html.includes('MarkReview'), 'Expected MarkReview UI HTML from --demo server');
+      assert.ok(html.includes('Sideink'), 'Expected Sideink UI HTML from --demo server');
       console.log('[PASS] 4. CLI ergonomics (--version, --help, --demo interactive workspace)');
     } finally {
       demoChild.kill();
     }
   }
 
-  console.log('\n=== ALL MARKREVIEW TESTS PASSED ===');
+  console.log('\n=== ALL SIDEINK TESTS PASSED ===');
 } finally {
   setTimeout(() => {
     try {

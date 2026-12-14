@@ -1,5 +1,5 @@
-/* MarkReview for Obsidian — Strictly isolated under .mr-obs-* namespace */
-.mr-obs-stream {
+/* Sideink for Obsidian — Strictly isolated under .si-obs-* namespace */
+.si-obs-stream {
   padding: 10px 12px;
   font-size: 13px;
   display: flex;
@@ -7,7 +7,7 @@
   gap: 10px;
 }
 
-.mr-obs-header {
+.si-obs-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -16,25 +16,25 @@
   border-bottom: 1px solid var(--background-modifier-border);
 }
 
-.mr-obs-title {
+.si-obs-title {
   font-weight: 700;
   font-size: 13.5px;
 }
 
-.mr-obs-actions {
+.si-obs-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
 }
 
-.mr-obs-btn {
+.si-obs-btn {
   font-size: 11.5px;
   padding: 3px 8px;
   border-radius: 5px;
   cursor: pointer;
 }
 
-.mr-obs-section-title {
+.si-obs-section-title {
   font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
@@ -43,7 +43,7 @@
   margin: 4px 0 2px;
 }
 
-.mr-obs-card {
+.si-obs-card {
   border: 1px solid var(--background-modifier-border);
   border-left: 3px solid #d97706;
   border-radius: 6px;
@@ -54,23 +54,23 @@
   gap: 5px;
 }
 
-.mr-obs-card.is-ai {
+.si-obs-card.is-ai {
   border-left-color: #0891b2;
 }
 
-.mr-obs-card.is-hunk {
+.si-obs-card.is-hunk {
   border-left-color: #2563eb;
 }
 
-.mr-obs-card.is-proposal {
+.si-obs-card.is-proposal {
   border-left-color: #7c3aed;
 }
 
-.mr-obs-card.is-resolved {
+.si-obs-card.is-resolved {
   opacity: 0.6;
 }
 
-.mr-obs-card-head {
+.si-obs-card-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -78,20 +78,20 @@
   font-size: 12px;
 }
 
-.mr-obs-author {
+.si-obs-author {
   font-weight: 700;
 }
 
-.mr-obs-card.is-ai .mr-obs-author {
+.si-obs-card.is-ai .si-obs-author {
   color: #0891b2;
 }
 
-.mr-obs-meta {
+.si-obs-meta {
   font-size: 10.5px;
   color: var(--text-muted);
 }
 
-.mr-obs-quote {
+.si-obs-quote {
   font-size: 11.5px;
   color: var(--text-muted);
   border-left: 2px solid var(--background-modifier-border);
@@ -99,12 +99,12 @@
   font-style: italic;
 }
 
-.mr-obs-body {
+.si-obs-body {
   line-height: 1.48;
   word-break: break-word;
 }
 
-.mr-obs-del {
+.si-obs-del {
   color: #dc2626;
   text-decoration: line-through;
   background: rgba(220, 38, 38, 0.09);
@@ -112,7 +112,7 @@
   border-radius: 2px;
 }
 
-.mr-obs-ins {
+.si-obs-ins {
   color: #1d4ed8;
   text-decoration: underline;
   background: rgba(29, 78, 216, 0.09);
@@ -120,44 +120,44 @@
   border-radius: 2px;
 }
 
-.mr-obs-card-foot {
+.si-obs-card-foot {
   display: flex;
   gap: 6px;
   margin-top: 2px;
 }
 
-.mr-obs-leaf {
+.si-obs-leaf {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 280px;
   height: 100%;
   overflow: hidden;
 }
 
-.mr-obs-leaf-paper {
+.si-obs-leaf-paper {
   overflow: auto;
   padding: 24px 32px 64px;
   line-height: 1.75;
 }
 
-.mr-obs-leaf-sheet {
+.si-obs-leaf-sheet {
   max-width: 720px;
   margin: 0 auto;
 }
 
-.mr-obs-leaf-margin {
+.si-obs-leaf-margin {
   border-left: 1px solid var(--background-modifier-border);
   overflow: auto;
   padding: 12px;
   background: var(--background-secondary);
 }
 
-.mr-obs-empty {
+.si-obs-empty {
   color: var(--text-muted);
   font-size: 12px;
   padding: 6px 0;
 }
 
-.mr-obs-modal textarea {
+.si-obs-modal textarea {
   width: 100%;
   min-height: 96px;
   margin: 8px 0;

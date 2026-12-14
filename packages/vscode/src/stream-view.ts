@@ -10,7 +10,7 @@ type StreamNode =
   | { kind: 'proposal'; proposal: EditProposalV2; absPath: string }
   | { kind: 'texFile'; node: TexProjectFileNode; absPath: string };
 
-export class MarkReviewStreamProvider implements vscode.TreeDataProvider<StreamNode> {
+export class SideinkStreamProvider implements vscode.TreeDataProvider<StreamNode> {
   private readonly emitter = new vscode.EventEmitter<StreamNode | undefined | void>();
   readonly onDidChangeTreeData = this.emitter.event;
 
@@ -99,7 +99,6 @@ export class MarkReviewStreamProvider implements vscode.TreeDataProvider<StreamN
       return item;
     }
 
-    // texFile node
     const item = new vscode.TreeItem(path.basename(element.node.relPath), vscode.TreeItemCollapsibleState.None);
     item.description = element.node.kind === 'root' ? 'TEX Root' : element.node.relPath;
     item.iconPath = new vscode.ThemeIcon(element.node.kind === 'root' ? 'book' : 'file-code');
@@ -129,7 +128,8 @@ export class MarkReviewStreamProvider implements vscode.TreeDataProvider<StreamN
           sections.push({ kind: 'section', id: 'texFiles', label: 'LaTeX Project Files', count: snap.texGraph.files.length });
         }
       } else if (folders && folders.length > 0) {
-        const wsThreads = this.engine.getStore(folders[0].uri.fsPath).listThreads().filter((t) => t.status === 'open');
+        const { store } = this.engine.getStoreForFile(folders[0].uri.fsPath);
+        const wsThreads = store.listThreads().filter((t) => t.status === 'open');
         sections.push({ kind: 'section', id: 'wsComments', label: 'Workspace Open Comments', count: wsThreads.length });
       }
       return sections;
@@ -139,14 +139,14 @@ export class MarkReviewStreamProvider implements vscode.TreeDataProvider<StreamN
 
     if (element.id === 'wsComments' && folders && folders.length > 0) {
       const wsRoot = folders[0].uri.fsPath;
-      return this.engine
-        .getStore(wsRoot)
+      const { store } = this.engine.getStoreForFile(wsRoot);
+      return store
         .listThreads()
         .filter((t) => t.status === 'open')
         .map((thread) => ({
           kind: 'thread',
           thread,
-          absPath: path.resolve(wsRoot, thread.docRelPath),
+          absPath: path.resolve(store.workspaceRoot, thread.docRelPath),
           line: thread.lineHint || 1,
         }));
     }

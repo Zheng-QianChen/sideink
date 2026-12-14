@@ -1,7 +1,8 @@
 {
-  "name": "@markreview/core",
-  "version": "0.8.0",
-  "description": "Lightweight zero-DOM core engine for MarkReview: .markreview/ Protocol v2 single-thread sidecar store, atomic CAS lock, academic Markdown/LaTeX soft-wrap diff3 engine, and multi-file .tex project graph.",
+  "name": "@sideink/core",
+  "version": "0.9.0",
+  "private": true,
+  "description": "Zero-DOM core engine for Sideink: .sideink/ Protocol v2 single-thread sidecar store, gzipped content-addressed checkpoints, os.tmpdir atomic CAS lock, CRLF-safe academic Markdown/LaTeX soft-wrap diff3 engine, and multi-file .tex project graph.",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",

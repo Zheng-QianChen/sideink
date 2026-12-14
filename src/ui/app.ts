@@ -152,7 +152,7 @@ const isStandaloneBrowserMode = Boolean(bridgeConfig);
 const app = isStandaloneBrowserMode
   ? null
   : new App(
-      { name: 'MarkReview', version: '0.8.0' },
+      { name: 'Sideink', version: '0.9.0' },
       { availableDisplayModes: ['inline', 'fullscreen'] },
       { autoResize: false },
     );
@@ -3278,12 +3278,12 @@ function buildAiFeedbackPrompt(): { text: string; count: number } | null {
 
   if (state.resolvedLang === 'en') {
     const lines: string[] = [
-      `Please revise the paper file \`${doc.filePath}\` based on my ${targetComments.length} review comment(s) in MarkReview:`,
+      `Please revise the paper file \`${doc.filePath}\` based on my ${targetComments.length} review comment(s) in Sideink:`,
       '',
       'Guidelines:',
       '1. Keep the source `.md` file 100% clean — do NOT inject raw comment markers into the Markdown.',
-      '2. Edit the `.md` file directly while preserving my locked Track Changes baseline so I can review and Accept/Reject each hunk in MarkReview.',
-      '3. Call `reply_review_comment` for each addressed comment explaining your edit briefly, or `add_review_comment` to leave your own AI Commenter margin comments (MarkReview auto-syncs changes).',
+      '2. Edit the `.md` file directly while preserving my locked Track Changes baseline so I can review and Accept/Reject each hunk in Sideink.',
+      '3. Call `reply_review_comment` for each addressed comment explaining your edit briefly, or `add_review_comment` to leave your own AI Commenter margin comments (Sideink auto-syncs changes).',
       '',
       'Review Comments:',
     ];
@@ -3308,7 +3308,7 @@ function buildAiFeedbackPrompt(): { text: string; count: number } | null {
           const sep = doc.filePath!.includes('\\') ? '\\' : '/';
           const lastSlash = Math.max(doc.filePath!.lastIndexOf('/'), doc.filePath!.lastIndexOf('\\'));
           const paperDir = lastSlash >= 0 ? doc.filePath!.slice(0, lastSlash) : '.';
-          const snapAbs = `${paperDir}${sep}.md-review${sep}${a.annotatedImagePath.replace(/[\\/]/g, sep)}`;
+          const snapAbs = `${paperDir}${sep}.sideink${sep}local${sep}${a.annotatedImagePath.replace(/[\\/]/g, sep)}`;
           lines.push(`   - Annotated Visual Snapshot (inspect with read_file): \`${snapAbs}\``);
         }
       } else {
@@ -3323,11 +3323,11 @@ function buildAiFeedbackPrompt(): { text: string; count: number } | null {
   }
 
   const lines: string[] = [
-    `请根据我在 MarkReview 中留下的 ${targetComments.length} 条审阅批注修改论文文件：\`${doc.filePath}\``,
+    `请根据我在 Sideink 中留下的 ${targetComments.length} 条审阅批注修改论文文件：\`${doc.filePath}\``,
     '',
     '修改要求：',
     '1. 保持原 `.md` 文件干净，不要在正文里写入批注语法；',
-    '2. 直接修改原 `.md` 文件并保留我已锁定的 Track Changes 基线（以便我在 MarkReview 审阅器里逐条查看修订并接受/拒绝）；',
+    '2. 直接修改原 `.md` 文件并保留我已锁定的 Track Changes 基线（以便我在 Sideink 审阅器里逐条查看修订并接受/拒绝）；',
     '3. 修改后调用 `reply_review_comment` 简要回复对应批注说明改动要点；如需主动补充审稿意见，可调用 `add_review_comment` 以专属「AI 审稿人」角色添加页边批注（审阅界面会自动同步更新）。',
     '',
     '批注清单：',
@@ -3354,7 +3354,7 @@ function buildAiFeedbackPrompt(): { text: string; count: number } | null {
         const sep = doc.filePath!.includes('\\') ? '\\' : '/';
         const lastSlash = Math.max(doc.filePath!.lastIndexOf('/'), doc.filePath!.lastIndexOf('\\'));
         const paperDir = lastSlash >= 0 ? doc.filePath!.slice(0, lastSlash) : '.';
-        const snapAbs = `${paperDir}${sep}.md-review${sep}${a.annotatedImagePath.replace(/[\\/]/g, sep)}`;
+        const snapAbs = `${paperDir}${sep}.sideink${sep}local${sep}${a.annotatedImagePath.replace(/[\\/]/g, sep)}`;
         lines.push(`   - 带框标注视觉快照（请先用 read_file 查看红框区域）：\`${snapAbs}\``);
       }
     } else {

@@ -41,4 +41,4 @@ for (const file of ['plugin.json', 'mcp_config.json', 'package.json', 'README.md
   }
 }
 
-console.log(`[sync:local] Synced MarkReview -> ${targetDir}`);
+console.log(`[sync:local] Synced Sideink -> ${targetDir}`);

@@ -10,15 +10,21 @@ const root = path.resolve(__dirname, '../../..');
 const distDir = path.join(root, 'packages/obsidian/dist');
 const mainJs = path.join(distDir, 'main.js');
 const manifest = JSON.parse(fs.readFileSync(path.join(distDir, 'manifest.json'), 'utf8'));
+const versions = JSON.parse(fs.readFileSync(path.join(distDir, 'versions.json'), 'utf8'));
 
-// 1. Verify Obsidian manifest & <=500 KiB + zero-CM6 budgets
-assert.equal(manifest.isDesktopOnly, true, 'Obsidian plugin must be desktop-only');
-const bytes = fs.statSync(mainJs).size;
-assert.ok(bytes > 5_000 && bytes <= 500 * 1024, `main.js must be <= 500 KiB; got ${bytes}`);
-assert.equal(fs.readFileSync(mainJs, 'utf8').includes('@codemirror/view'), false, 'Zero CM6 allowed in Obsidian plugin');
+// 1. Verify Obsidian P0-5 store compliance: pure ID (no 'obsidian'), versions.json, zero innerHTML, zero node:*, <=300 KiB, zero CM6
+assert.equal(manifest.id, 'sideink');
+assert.equal(manifest.isDesktopOnly, true);
+assert.equal(versions['0.9.0'], '1.5.0');
+const code = fs.readFileSync(mainJs, 'utf8');
+const bytes = Buffer.byteLength(code, 'utf8');
+assert.ok(bytes > 5_000 && bytes <= 300 * 1024, `main.js must be <= 300 KiB; got ${bytes}`);
+assert.equal(code.includes('@codemirror/view'), false, 'Zero CM6 allowed in Obsidian plugin');
+assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(code), false, 'Zero innerHTML allowed in Obsidian plugin');
+assert.equal(code.includes('node:fs'), false, 'Plain fs require required for Electron compatibility');
 
-// 2. Headless Obsidian host smoke test (testing `_markreview` non-dot sidecar, baseline, comment, accept/reject diff3!)
-const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), 'markreview-obs-smoke-'));
+// 2. Headless Obsidian host smoke test (testing unified resolveReviewRoot, `_sideink`, native MarkdownRenderer & diff3 reject!)
+const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), 'sideink-obs-smoke-'));
 try {
   const noteRel = 'notes/paper.md';
   const noteAbs = path.join(tmpVault, noteRel);
@@ -30,9 +36,10 @@ try {
   const commands = new Map();
   const views = new Map();
 
-  class Plugin {
-    constructor(app, manifestObj) { this.app = app; this.manifest = manifestObj; }
-    async loadData() { return { sidecarDir: '_markreview', authorName: 'Obsidian Author', softWrapDiff: true }; }
+  class Component { onload() {} onunload() {} }
+  class Plugin extends Component {
+    constructor(app, manifestObj) { super(); this.app = app; this.manifest = manifestObj; }
+    async loadData() { return { sidecarDir: '_sideink', authorName: 'Obsidian Author', softWrapDiff: true }; }
     async saveData() {}
     addRibbonIcon() { return {}; }
     addCommand(cmd) { commands.set(cmd.id, cmd); }
@@ -40,14 +47,15 @@ try {
     addSettingTab() {}
     registerEvent() {}
   }
-  class ItemView { constructor(leaf) { this.leaf = leaf; this.contentEl = {}; } }
+  class ItemView extends Component { constructor(leaf) { super(); this.leaf = leaf; this.contentEl = {}; } }
   class Modal { constructor(app) { this.app = app; this.contentEl = {}; } open() {} close() {} }
   class PluginSettingTab { constructor(app, plugin) { this.app = app; this.plugin = plugin; } }
   class Notice { constructor() {} }
   class Setting { setName() { return this; } setDesc() { return this; } addText() { return this; } addDropdown() { return this; } addToggle() { return this; } }
   class MarkdownView {}
+  class MarkdownRenderer { static async render() {} }
 
-  const mockObsidian = { Plugin, ItemView, Modal, PluginSettingTab, Notice, Setting, MarkdownView };
+  const mockObsidian = { Component, Plugin, ItemView, Modal, PluginSettingTab, Notice, Setting, MarkdownView, MarkdownRenderer };
   const origLoad = Module._load;
   Module._load = function (request, parent, isMain) {
     if (request === 'obsidian') return mockObsidian;
@@ -78,12 +86,11 @@ try {
   const plugin = new PluginClass(mockApp, manifest);
   await plugin.onload();
 
-  assert.ok(views.has('markreview-stream-view') && views.has('markreview-read-leaf-view'));
+  assert.ok(views.has('sideink-stream-view') && views.has('sideink-read-leaf-view'));
   assert.ok(commands.has('add-comment-selection') && commands.has('lock-baseline') && commands.has('open-word-review-leaf'));
 
-  // Lock baseline -> edit note -> verify hunk -> reject via diff3 -> restored!
   await plugin.lockActiveBaseline();
-  assert.ok(fs.existsSync(path.join(tmpVault, '_markreview', 'project.json')), 'Expected non-dot _markreview/ folder for Obsidian Sync safety');
+  assert.ok(fs.existsSync(path.join(tmpVault, '_sideink', 'project.json')), 'Expected non-dot _sideink/ folder for Obsidian Sync safety');
   noteContent = '# Paper\n\nOriginal paragraph with revised claim.\n';
   fs.writeFileSync(noteAbs, noteContent, 'utf8');
 
@@ -95,7 +102,7 @@ try {
   await plugin.rejectHunk(mockFile, st1.hunks[0].id);
   assert.ok(noteContent.includes('baseline claim'), 'Obsidian diff3 reject must cleanly revert hunk');
 
-  console.log(`[PASS] obsidian-markreview M3 O2-Lite smoke test (main.js ${(bytes / 1024).toFixed(1)} KiB, _markreview/ Sync-safe)`);
+  console.log(`[PASS] Sideink Obsidian P0-5 smoke test (main.js ${(bytes / 1024).toFixed(1)} KiB, 0 innerHTML, _sideink/ Sync-safe)`);
 } finally {
   fs.rmSync(tmpVault, { recursive: true, force: true });
 }

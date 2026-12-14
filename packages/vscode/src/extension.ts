@@ -2,14 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as vscode from 'vscode';
 import {
-  MarkReviewProtocolStore,
+  SideinkProtocolStore,
   acceptHunkOnBaseline,
+  computeMinimalEditRange,
   rejectHunkWithMerge,
   type ReviewThreadV2,
 } from '../../core/src/index.js';
 import { openFigureAnnotatorWebview } from './figure-webview.js';
 import { VsCodeReviewEngine, type DocumentReviewSnapshot } from './review-engine.js';
-import { MarkReviewStreamProvider } from './stream-view.js';
+import { SideinkStreamProvider } from './stream-view.js';
 import { WordReviewProjectionPanel } from './word-preview-webview.js';
 
 const SUPPORTED_SELECTOR: vscode.DocumentSelector = [
@@ -27,40 +28,40 @@ interface NativeThreadMeta {
 
 export function activate(context: vscode.ExtensionContext): void {
   const engine = new VsCodeReviewEngine();
-  const streamProvider = new MarkReviewStreamProvider(engine);
+  const streamProvider = new SideinkStreamProvider(engine);
   const wordPreview = new WordReviewProjectionPanel();
   const snapshots = new Map<string, DocumentReviewSnapshot>();
   const nativeThreads = new Map<string, vscode.CommentThread>();
   const threadMetaMap = new WeakMap<vscode.CommentThread, NativeThreadMeta>();
 
-  // ==================== Native Always-On Editor Decorations (0 CM6, 0 Webview RAM) ====================
+  // ==================== Theme-Aware Always-On Native Decorations (P0-6) ====================
   const insDeco = vscode.window.createTextEditorDecorationType({
     textDecoration: 'underline #2563eb 1.5px',
-    backgroundColor: 'rgba(37, 99, 235, 0.08)',
-    overviewRulerColor: '#2563eb',
+    backgroundColor: new vscode.ThemeColor('sideink.insertionBackground'),
+    overviewRulerColor: new vscode.ThemeColor('sideink.insertionOverview'),
     overviewRulerLane: vscode.OverviewRulerLane.Right,
   });
 
   const delMarkerDeco = vscode.window.createTextEditorDecorationType({
-    overviewRulerColor: '#dc2626',
+    overviewRulerColor: new vscode.ThemeColor('sideink.deletionOverview'),
     overviewRulerLane: vscode.OverviewRulerLane.Right,
   });
 
   const humanCommentDeco = vscode.window.createTextEditorDecorationType({
-    backgroundColor: 'rgba(217, 119, 6, 0.14)',
+    backgroundColor: new vscode.ThemeColor('sideink.humanCommentBackground'),
     borderWidth: '0 0 1.5px 0',
     borderStyle: 'solid',
-    borderColor: '#d97706',
-    overviewRulerColor: '#d97706',
+    borderColor: new vscode.ThemeColor('sideink.humanCommentBorder'),
+    overviewRulerColor: new vscode.ThemeColor('sideink.humanCommentBorder'),
     overviewRulerLane: vscode.OverviewRulerLane.Left,
   });
 
   const aiCommentDeco = vscode.window.createTextEditorDecorationType({
-    backgroundColor: 'rgba(8, 145, 178, 0.14)',
+    backgroundColor: new vscode.ThemeColor('sideink.aiCommentBackground'),
     borderWidth: '0 0 1.5px 0',
     borderStyle: 'solid',
-    borderColor: '#0891b2',
-    overviewRulerColor: '#0891b2',
+    borderColor: new vscode.ThemeColor('sideink.aiCommentBorder'),
+    overviewRulerColor: new vscode.ThemeColor('sideink.aiCommentBorder'),
     overviewRulerLane: vscode.OverviewRulerLane.Left,
   });
 
@@ -73,14 +74,15 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   const proposalDeco = vscode.window.createTextEditorDecorationType({
-    backgroundColor: 'rgba(124, 58, 237, 0.12)',
-    border: '1px dashed #7c3aed',
-    overviewRulerColor: '#7c3aed',
+    backgroundColor: new vscode.ThemeColor('sideink.proposalBackground'),
+    border: '1px dashed',
+    borderColor: new vscode.ThemeColor('sideink.proposalBorder'),
+    overviewRulerColor: new vscode.ThemeColor('sideink.proposalBorder'),
     overviewRulerLane: vscode.OverviewRulerLane.Right,
   });
 
   // ==================== Native CommentController (Gutter + Margin Threads) ====================
-  const commentController = vscode.comments.createCommentController('markreview', 'MarkReview');
+  const commentController = vscode.comments.createCommentController('sideink', 'Sideink');
   commentController.commentingRangeProvider = {
     provideCommentingRanges: (document: vscode.TextDocument) => {
       if (document.uri.scheme !== 'file') return [];
@@ -90,19 +92,19 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   };
   commentController.options = {
-    placeHolder: 'Add MarkReview comment (saved cleanly to .markreview/threads/)...',
-    prompt: 'MarkReview Comment',
+    placeHolder: 'Add Sideink comment (saved cleanly to .sideink/threads/)...',
+    prompt: 'Sideink Comment',
   };
 
   // ==================== Activity Bar Stream View & Status Bar ====================
-  const treeView = vscode.window.createTreeView('markreview.streamView', {
+  const treeView = vscode.window.createTreeView('sideink.streamView', {
     treeDataProvider: streamProvider,
     showCollapseAll: true,
   });
 
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 95);
-  statusBar.command = 'markreview.quickMenu';
-  statusBar.tooltip = 'MarkReview — Click for Quick Review Actions';
+  statusBar.command = 'sideink.quickMenu';
+  statusBar.tooltip = 'Sideink — Click for Quick Review Actions';
 
   const codeLensEmitter = new vscode.EventEmitter<void>();
 
@@ -142,7 +144,7 @@ export function activate(context: vscode.ExtensionContext): void {
         ct.range = range;
         ct.comments = comments;
       }
-      ct.label = thr.sectionPath ? `MarkReview · ${thr.sectionPath}` : 'MarkReview';
+      ct.label = thr.sectionPath ? `Sideink · ${thr.sectionPath}` : 'Sideink';
       ct.contextValue = thr.status === 'resolved' ? 'resolved' : 'open';
       ct.state =
         thr.status === 'resolved'
@@ -155,7 +157,6 @@ export function activate(context: vscode.ExtensionContext): void {
       });
     }
 
-    // Dispose removed threads for this document
     for (const [key, ct] of nativeThreads.entries()) {
       if (key.startsWith(uriKeyPrefix) && !activeIds.has(key)) {
         ct.dispose();
@@ -180,14 +181,16 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       if (h.oldText.length > 0) {
         const pos = doc.positionAt(h.newStart);
-        const preview = h.oldText.replace(/\s+/g, ' ').trim().slice(0, 36);
+        // P0-6: Compact inline deletion pill (<= 24 chars + remaining count; full text lives cleanly in Hover!)
+        const flat = h.oldText.replace(/\s+/g, ' ').trim();
+        const clipped = flat.length > 24 ? `${flat.slice(0, 24)}… (+${flat.length - 24})` : flat;
         delMarkers.push({
           range: new vscode.Range(pos, pos),
           renderOptions: {
             before: {
-              contentText: ` −${preview}${h.oldText.trim().length > 36 ? '…' : ''} `,
+              contentText: ` −${clipped} `,
               color: '#dc2626',
-              backgroundColor: 'rgba(220, 38, 38, 0.12)',
+              backgroundColor: 'rgba(220, 38, 38, 0.11)',
               textDecoration: 'line-through',
               margin: '0 4px 0 0',
             },
@@ -230,14 +233,14 @@ export function activate(context: vscode.ExtensionContext): void {
     editor.setDecorations(proposalDeco, propRanges);
   }
 
-  function refreshEditor(editor?: vscode.TextEditor): void {
+  function refreshEditor(editor?: vscode.TextEditor, options?: { refreshFigures?: boolean; forceDisk?: boolean }): void {
     const target = editor || vscode.window.activeTextEditor;
     if (!target) {
       statusBar.hide();
       streamProvider.update(null);
       return;
     }
-    const snap = engine.computeDocumentSnapshot(target.document);
+    const snap = engine.computeDocumentSnapshot(target.document, options);
     if (!snap) {
       statusBar.hide();
       streamProvider.update(null);
@@ -253,7 +256,8 @@ export function activate(context: vscode.ExtensionContext): void {
     const openNotes = snap.threads.filter((t) => t.status === 'open').length;
     const changes = snap.hunks.length;
     const props = snap.proposals.length;
-    statusBar.text = `$(book) MarkReview · ${openNotes} notes · ${changes} changes${props > 0 ? ` · ${props} AI proposals` : ''}`;
+    const conflictTag = snap.conflictBothDirs ? ' · $(warning) dual dir' : '';
+    statusBar.text = `$(book) Sideink · ${openNotes} notes · ${changes} changes${props > 0 ? ` · ${props} proposals` : ''}${conflictTag}`;
     statusBar.show();
 
     if (wordPreview.isOpenFor(snap.absPath)) {
@@ -262,7 +266,7 @@ export function activate(context: vscode.ExtensionContext): void {
         (line) => jumpToLine(target, line),
         (action, hunkId) => {
           void vscode.commands.executeCommand(
-            action === 'accept' ? 'markreview.acceptHunk' : 'markreview.rejectHunk',
+            action === 'accept' ? 'sideink.acceptHunk' : 'sideink.rejectHunk',
             snap.absPath,
             hunkId,
           );
@@ -290,26 +294,24 @@ export function activate(context: vscode.ExtensionContext): void {
       md.supportThemeIcons = true;
       let hasContent = false;
 
-      // 1. Track Changes Hunk Hover (with clickable Accept / Reject command links!)
       for (const h of snap.hunks) {
         const hit =
           (offset >= h.newStart && offset <= Math.max(h.newEnd, h.newStart + 1)) ||
           (h.type === 'delete' && position.line + 1 === h.newLine && Math.abs(offset - h.newStart) <= 2);
         if (hit) {
           hasContent = true;
-          md.appendMarkdown(`**$(diff) MarkReview Track Change** (\`${h.type}\`)\n\n`);
-          if (h.oldText) md.appendMarkdown(`- **Was:** ~~${h.oldText.replace(/\n/g, ' ↵ ').slice(0, 240)}~~\n`);
-          if (h.newText) md.appendMarkdown(`- **Now:** **${h.newText.replace(/\n/g, ' ↵ ').slice(0, 240)}**\n`);
+          md.appendMarkdown(`**$(diff) Sideink Track Change** (\`${h.type}\`)\n\n`);
+          if (h.oldText) md.appendMarkdown(`- **Was:** ~~${h.oldText.replace(/\r?\n/g, ' ↵ ').slice(0, 320)}~~\n`);
+          if (h.newText) md.appendMarkdown(`- **Now:** **${h.newText.replace(/\r?\n/g, ' ↵ ').slice(0, 320)}**\n`);
           const acceptArgs = encodeURIComponent(JSON.stringify([snap.absPath, h.id]));
           const rejectArgs = encodeURIComponent(JSON.stringify([snap.absPath, h.id]));
           md.appendMarkdown(
-            `\n[$(check) Accept](command:markreview.acceptHunk?${acceptArgs}) &nbsp;|&nbsp; [$(discard) Reject (diff3 Safe)](command:markreview.rejectHunk?${rejectArgs})\n\n---\n\n`,
+            `\n[$(check) Accept](command:sideink.acceptHunk?${acceptArgs}) &nbsp;|&nbsp; [$(discard) Reject (diff3 Safe)](command:sideink.rejectHunk?${rejectArgs})\n\n---\n\n`,
           );
           break;
         }
       }
 
-      // 2. Comment Thread Hover
       for (const thr of snap.threads) {
         const a = snap.resolvedAnchors.get(thr.id);
         if (!a) continue;
@@ -321,11 +323,10 @@ export function activate(context: vscode.ExtensionContext): void {
             md.appendMarkdown(`> **${r.author}:** ${r.body}\n\n`);
           }
           const copyArgs = encodeURIComponent(JSON.stringify([snap.absPath]));
-          md.appendMarkdown(`[$(copy) Copy Open Notes for AI](command:markreview.copyNotesForAi?${copyArgs})\n\n---\n\n`);
+          md.appendMarkdown(`[$(copy) Copy Open Notes for AI](command:sideink.copyNotesForAi?${copyArgs})\n\n---\n\n`);
         }
       }
 
-      // 3. BibTeX Citation Hover (`[@key]` in Markdown or `\cite{key}` in LaTeX)
       const lineText = document.lineAt(position.line).text;
       const citeKeys: string[] = [];
       for (const m of lineText.matchAll(/\\cite[a-z*]*\*?(?:\[[^\]]*\]){0,2}\{([^}]+)\}/g)) {
@@ -352,7 +353,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       }
 
-      // 3b. Cross-file LaTeX \ref{...} / \eqref{...} / \autoref{...} label lookup across multi-file .tex graph
+      // Cross-file LaTeX \ref / \eqref / \cref label lookup
       if (snap.format === 'latex') {
         for (const rm of lineText.matchAll(/\\(?:eq|auto|page|c|C)?ref\{([^}\n]+)\}/g)) {
           const s = rm.index ?? 0;
@@ -390,7 +391,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       }
 
-      // 3c. Inline / display LaTeX formula preview on hover
+      // Formula source preview on hover
       for (const mm of lineText.matchAll(/\$\$([^$\n]+)\$\$|\$([^$\n]+)\$/g)) {
         const s = mm.index ?? 0;
         const e = s + mm[0].length;
@@ -398,23 +399,26 @@ export function activate(context: vscode.ExtensionContext): void {
           const expr = (mm[1] || mm[2] || '').trim();
           if (expr && !/^\d+(?:[.,]\d+)?$/.test(expr)) {
             hasContent = true;
-            md.appendMarkdown(`**$(symbol-operator) Formula Preview**\n\n\`\`\`latex\n${expr}\n\`\`\`\n\n`);
+            md.appendMarkdown(`**$(symbol-operator) Formula Source**\n\n\`\`\`latex\n${expr}\n\`\`\`\n\n`);
           }
         }
       }
 
-      // 4. Figure Reference Hover (Markdown image OR LaTeX `\includegraphics`)
+      // Figure quick-annotate hover
       const figMatch =
-        lineText.match(/\\includegraphics(?:\[[^\]]*\])?\s*\{([^}\n]+)\}/) ||
+        lineText.match(/\\includegraphics(?:\[([^\]]*)\])?\s*\{([^}\n]+)\}/) ||
         lineText.match(/!\[[^\]]*\]\((?:<([^>\n]+)>|([^\n)]+?))(?:\s+["'][^"']*["'])?\)/) ||
         lineText.match(/!\[\[([^\]|\n]+?)(?:\|[^\]]*)?\]\]/);
       if (figMatch) {
-        const rawSrc = (figMatch[1] || figMatch[2] || '').trim();
+        const rawSrc = (figMatch[2] || figMatch[1] || '').trim();
+        const opts = figMatch[0].startsWith('\\includegraphics') ? figMatch[1] || '' : '';
+        const pageM = opts.match(/\bpage\s*=\s*(\d+)/i);
+        const page = pageM ? Number(pageM[1]) : undefined;
         if (rawSrc) {
           hasContent = true;
-          const figArgs = encodeURIComponent(JSON.stringify([snap.absPath, rawSrc, position.line + 1]));
+          const figArgs = encodeURIComponent(JSON.stringify([snap.absPath, rawSrc, position.line + 1, page]));
           md.appendMarkdown(
-            `**$(file-media) Figure:** \`${rawSrc}\` &nbsp; [$(edit) Box-Annotate Figure](command:markreview.annotateFigure?${figArgs})\n\n`,
+            `**$(file-media) Figure:** \`${rawSrc}\`${page ? ` (page ${page})` : ''} &nbsp; [$(edit) Box-Annotate Figure](command:sideink.annotateFigure?${figArgs})\n\n`,
           );
         }
       }
@@ -423,62 +427,66 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   });
 
-  // ==================== Native CodeLensProvider ====================
+  // ==================== Low-Noise CodeLensProvider (P0-6: defaults to active cursor line only!) ====================
   const codeLensProvider = vscode.languages.registerCodeLensProvider(SUPPORTED_SELECTOR, {
     onDidChangeCodeLenses: codeLensEmitter.event,
     provideCodeLenses(document) {
-      if (!vscode.workspace.getConfiguration('markreview').get<boolean>('showCodeLens', true)) {
-        return [];
-      }
+      const mode = vscode.workspace.getConfiguration('sideink').get<string>('codeLensMode', 'cursor');
+      if (mode === 'off') return [];
       const snap = snapshots.get(document.uri.fsPath.toLowerCase()) || engine.computeDocumentSnapshot(document);
       if (!snap) return [];
       const lenses: vscode.CodeLens[] = [];
 
-      // Hunk Accept / Reject CodeLenses (cap at 60 to stay ultra-fast on massive diffs)
-      for (const h of snap.hunks.slice(0, 60)) {
+      const activeEditor = vscode.window.activeTextEditor;
+      const activeLine = activeEditor && activeEditor.document === document ? activeEditor.selection.active.line + 1 : -1;
+
+      const hunksToShow =
+        mode === 'all'
+          ? snap.hunks.slice(0, 40)
+          : snap.hunks.filter((h) => Math.abs(h.newLine - activeLine) <= 1).slice(0, 4);
+
+      for (const h of hunksToShow) {
         const ln = Math.max(0, Math.min(document.lineCount - 1, h.newLine - 1));
         const r = new vscode.Range(ln, 0, ln, 0);
         lenses.push(
           new vscode.CodeLens(r, {
             title: '$(check) Accept',
-            command: 'markreview.acceptHunk',
+            command: 'sideink.acceptHunk',
             arguments: [snap.absPath, h.id],
           }),
           new vscode.CodeLens(r, {
             title: '$(discard) Reject',
-            command: 'markreview.rejectHunk',
+            command: 'sideink.rejectHunk',
             arguments: [snap.absPath, h.id],
           }),
         );
       }
 
-      // Option C AI Proposals CodeLenses
       for (const p of snap.proposals) {
         const ln = Math.max(0, Math.min(document.lineCount - 1, (p.lineHint || 1) - 1));
         const r = new vscode.Range(ln, 0, ln, 0);
         lenses.push(
           new vscode.CodeLens(r, {
             title: `$(sparkle) Apply AI Proposal (${p.author})`,
-            command: 'markreview.applyProposal',
+            command: 'sideink.applyProposal',
             arguments: [snap.absPath, p.id],
           }),
           new vscode.CodeLens(r, {
             title: '$(close) Dismiss',
-            command: 'markreview.dismissProposal',
+            command: 'sideink.dismissProposal',
             arguments: [snap.absPath, p.id],
           }),
         );
       }
 
-      // Figure Box-Annotate CodeLenses (.tex \includegraphics AND .md images)
       if (snap.format === 'latex') {
         for (const f of snap.texFigures) {
           const ln = Math.max(0, Math.min(document.lineCount - 1, f.line - 1));
           lenses.push(
             new vscode.CodeLens(new vscode.Range(ln, 0, ln, 0), {
-              title: `$(file-media) Box-Annotate Figure${f.isVectorPdf ? ' (PDF)' : ''}`,
-              command: 'markreview.annotateFigure',
-              arguments: [snap.absPath, f.rawSrc, f.line],
+              title: `$(file-media) Box-Annotate Figure${f.isVectorPdf ? ` (PDF${f.page ? ` p.${f.page}` : ''})` : ''}`,
+              command: 'sideink.annotateFigure',
+              arguments: [snap.absPath, f.rawSrc, f.line, f.page],
             }),
           );
         }
@@ -488,7 +496,7 @@ export function activate(context: vscode.ExtensionContext): void {
           lenses.push(
             new vscode.CodeLens(new vscode.Range(ln, 0, ln, 0), {
               title: '$(file-media) Box-Annotate Figure',
-              command: 'markreview.annotateFigure',
+              command: 'sideink.annotateFigure',
               arguments: [snap.absPath, f.rawSrc, f.line],
             }),
           );
@@ -499,18 +507,24 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   });
 
-  // ==================== Native WorkspaceEdit Hunk Accept / Reject (Option C diff3 Safe!) ====================
+  // ==================== P0-3 Live-Checked Minimal-Range WorkspaceEdit Hunk Accept / Reject ====================
   async function acceptHunkCmd(absPath?: string, hunkId?: string): Promise<void> {
     const editor = vscode.window.activeTextEditor;
     const targetPath = absPath || editor?.document.uri.fsPath;
     if (!targetPath) return;
-    const snap = snapshots.get(targetPath.toLowerCase()) || (editor ? engine.computeDocumentSnapshot(editor.document) : null);
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(targetPath));
+    // P0-3: Always recompute against live `doc.getText()`, never a stale debounced snapshot!
+    const snap = engine.computeDocumentSnapshot(doc);
     if (!snap || snap.hunks.length === 0) return;
 
     const hunk = hunkId ? snap.hunks.find((h) => h.id === hunkId) : snap.hunks[0];
-    if (!hunk) return;
+    if (!hunk) {
+      void vscode.window.showInformationMessage('Sideink: This tracked change was already updated — refreshed.');
+      refreshEditor();
+      return;
+    }
 
-    const store = engine.getStore(snap.workspaceRoot);
+    const { store } = engine.getStoreForFile(snap.workspaceRoot, snap.absPath);
     const nextBaseline = acceptHunkOnBaseline(snap.baseline.baselineContent, hunk);
     store.setBaseline(snap.absPath, nextBaseline, 'Accepted hunk');
     refreshEditor();
@@ -521,19 +535,25 @@ export function activate(context: vscode.ExtensionContext): void {
     const targetPath = absPath || editor?.document.uri.fsPath;
     if (!targetPath) return;
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(targetPath));
-    const snap = snapshots.get(targetPath.toLowerCase()) || engine.computeDocumentSnapshot(doc);
+    // P0-3: Always recompute live snapshot against current buffer before rejecting!
+    const snap = engine.computeDocumentSnapshot(doc);
     if (!snap || snap.hunks.length === 0) return;
 
     const hunk = hunkId ? snap.hunks.find((h) => h.id === hunkId) : snap.hunks[0];
-    if (!hunk) return;
+    if (!hunk) {
+      void vscode.window.showInformationMessage('Sideink: This tracked change no longer exists — refreshed.');
+      refreshEditor();
+      return;
+    }
 
-    const lastAiCheckpoint =
-      [...snap.baseline.checkpoints].reverse().find((c) => c.actor === 'ai' || c.actor === 'external')?.content || null;
-    const res = rejectHunkWithMerge(snap.baseline.baselineContent, lastAiCheckpoint, doc.getText(), hunk);
+    const { store } = engine.getStoreForFile(snap.workspaceRoot, snap.absPath);
+    const lastAiCheckpoint = store.getLatestActorCheckpointContent(snap.absPath, ['ai', 'external']);
+    const liveText = doc.getText();
+    const res = rejectHunkWithMerge(snap.baseline.baselineContent, lastAiCheckpoint, liveText, hunk);
 
     if (!res.ok || res.conflict) {
       const choice = await vscode.window.showWarningMessage(
-        `MarkReview diff3 Guard: ${res.reason || 'Human edits overlap this change.'}`,
+        `Sideink diff3 Guard: ${res.reason || 'Human edits overlap this change.'}`,
         'Force Revert Hunk',
         'Cancel',
       );
@@ -545,10 +565,11 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
 
-    // Apply via native WorkspaceEdit -> preserves full VS Code Ctrl+Z undo stack!
-    const fullRange = new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length));
+    // P0-3: Apply ONLY the minimal changed range (NEVER full-document replace -> preserves cursor, folds, scroll & undo!)
+    const minEdit = res.minimalEdit || computeMinimalEditRange(liveText, res.newDoc);
+    if (!minEdit) return;
     const edit = new vscode.WorkspaceEdit();
-    edit.replace(doc.uri, fullRange, res.newDoc);
+    edit.replace(doc.uri, new vscode.Range(doc.positionAt(minEdit.start), doc.positionAt(minEdit.end)), minEdit.insert);
     await vscode.workspace.applyEdit(edit);
     refreshEditor();
   }
@@ -568,17 +589,17 @@ export function activate(context: vscode.ExtensionContext): void {
     codeLensProvider,
     codeLensEmitter,
 
-    vscode.commands.registerCommand('markreview.addComment', async () => {
+    vscode.commands.registerCommand('sideink.addComment', async () => {
       const editor = vscode.window.activeTextEditor;
       if (!editor || editor.document.uri.scheme !== 'file') return;
       const ctx = engine.extractQuoteContext(editor.document, editor.selection);
       const body = await vscode.window.showInputBox({
-        prompt: `Comment on "${ctx.quote.slice(0, 60)}" (saved cleanly to .markreview/)`,
+        prompt: `Comment on "${ctx.quote.slice(0, 60)}" (saved cleanly to .sideink/)`,
         placeHolder: 'Write your review comment...',
       });
       if (!body || !body.trim()) return;
       const wsRoot = engine.resolveWorkspaceRoot(editor.document.uri.fsPath);
-      const store = engine.getStore(wsRoot);
+      const { store } = engine.getStoreForFile(wsRoot, editor.document.uri.fsPath);
       store.createThread(editor.document.uri.fsPath, {
         anchor: {
           kind: 'text',
@@ -600,11 +621,11 @@ export function activate(context: vscode.ExtensionContext): void {
       refreshEditor(editor);
     }),
 
-    vscode.commands.registerCommand('markreview.submitNativeComment', async (reply: vscode.CommentReply) => {
+    vscode.commands.registerCommand('sideink.submitNativeComment', async (reply: vscode.CommentReply) => {
       const doc = await vscode.workspace.openTextDocument(reply.thread.uri);
       const ctx = engine.extractQuoteContext(doc, reply.thread.range);
       const wsRoot = engine.resolveWorkspaceRoot(doc.uri.fsPath);
-      const store = engine.getStore(wsRoot);
+      const { store } = engine.getStoreForFile(wsRoot, doc.uri.fsPath);
       store.createThread(doc.uri.fsPath, {
         anchor: {
           kind: 'text',
@@ -626,13 +647,13 @@ export function activate(context: vscode.ExtensionContext): void {
       refreshEditor();
     }),
 
-    vscode.commands.registerCommand('markreview.replyNativeComment', (reply: vscode.CommentReply) => {
+    vscode.commands.registerCommand('sideink.replyNativeComment', (reply: vscode.CommentReply) => {
       const meta = threadMetaMap.get(reply.thread);
       if (!meta) {
-        void vscode.commands.executeCommand('markreview.submitNativeComment', reply);
+        void vscode.commands.executeCommand('sideink.submitNativeComment', reply);
         return;
       }
-      const store = engine.getStore(meta.workspaceRoot);
+      const { store } = engine.getStoreForFile(meta.workspaceRoot, meta.absPath);
       store.replyToThread(meta.absPath, meta.threadId, {
         author: engine.getDefaultAuthor(),
         body: reply.text.trim(),
@@ -640,82 +661,98 @@ export function activate(context: vscode.ExtensionContext): void {
       refreshEditor();
     }),
 
-    vscode.commands.registerCommand('markreview.resolveThread', (thread: vscode.CommentThread) => {
+    vscode.commands.registerCommand('sideink.resolveThread', (thread: vscode.CommentThread) => {
       const meta = threadMetaMap.get(thread);
       if (!meta) return;
-      engine.getStore(meta.workspaceRoot).updateThread(meta.absPath, meta.threadId, (c) => ({ ...c, status: 'resolved' }));
+      engine.getStoreForFile(meta.workspaceRoot, meta.absPath).store.updateThread(meta.absPath, meta.threadId, (c) => ({
+        ...c,
+        status: 'resolved',
+      }));
       refreshEditor();
     }),
 
-    vscode.commands.registerCommand('markreview.reopenThread', (thread: vscode.CommentThread) => {
+    vscode.commands.registerCommand('sideink.reopenThread', (thread: vscode.CommentThread) => {
       const meta = threadMetaMap.get(thread);
       if (!meta) return;
-      engine.getStore(meta.workspaceRoot).updateThread(meta.absPath, meta.threadId, (c) => ({ ...c, status: 'open' }));
+      engine.getStoreForFile(meta.workspaceRoot, meta.absPath).store.updateThread(meta.absPath, meta.threadId, (c) => ({
+        ...c,
+        status: 'open',
+      }));
       refreshEditor();
     }),
 
-    vscode.commands.registerCommand('markreview.deleteThread', (thread: vscode.CommentThread) => {
+    vscode.commands.registerCommand('sideink.deleteThread', (thread: vscode.CommentThread) => {
       const meta = threadMetaMap.get(thread);
       if (!meta) return;
-      engine.getStore(meta.workspaceRoot).deleteThread(meta.absPath, meta.threadId);
+      engine.getStoreForFile(meta.workspaceRoot, meta.absPath).store.deleteThread(meta.absPath, meta.threadId);
       thread.dispose();
       refreshEditor();
     }),
 
-    vscode.commands.registerCommand('markreview.lockBaseline', () => {
+    vscode.commands.registerCommand('sideink.lockBaseline', () => {
       const editor = vscode.window.activeTextEditor;
       if (!editor || editor.document.uri.scheme !== 'file') return;
       const wsRoot = engine.resolveWorkspaceRoot(editor.document.uri.fsPath);
-      engine.getStore(wsRoot).setBaseline(editor.document.uri.fsPath, editor.document.getText(), 'Manual Baseline');
+      engine.getStoreForFile(wsRoot, editor.document.uri.fsPath).store.setBaseline(
+        editor.document.uri.fsPath,
+        editor.document.getText(),
+        'Manual Baseline',
+      );
       refreshEditor(editor);
-      void vscode.window.showInformationMessage('MarkReview: Current document locked as Track Changes baseline.');
+      void vscode.window.showInformationMessage('Sideink: Current document locked as Track Changes baseline.');
     }),
 
-    vscode.commands.registerCommand('markreview.acceptHunk', acceptHunkCmd),
-    vscode.commands.registerCommand('markreview.rejectHunk', rejectHunkCmd),
+    vscode.commands.registerCommand('sideink.acceptHunk', acceptHunkCmd),
+    vscode.commands.registerCommand('sideink.rejectHunk', rejectHunkCmd),
 
-    vscode.commands.registerCommand('markreview.acceptAllHunks', () => {
+    vscode.commands.registerCommand('sideink.acceptAllHunks', () => {
       const editor = vscode.window.activeTextEditor;
       if (!editor || editor.document.uri.scheme !== 'file') return;
       const wsRoot = engine.resolveWorkspaceRoot(editor.document.uri.fsPath);
-      engine.getStore(wsRoot).setBaseline(editor.document.uri.fsPath, editor.document.getText(), 'Accepted All');
+      engine.getStoreForFile(wsRoot, editor.document.uri.fsPath).store.setBaseline(
+        editor.document.uri.fsPath,
+        editor.document.getText(),
+        'Accepted All',
+      );
       refreshEditor(editor);
-      void vscode.window.showInformationMessage('MarkReview: Accepted all tracked changes.');
+      void vscode.window.showInformationMessage('Sideink: Accepted all tracked changes.');
     }),
 
-    vscode.commands.registerCommand('markreview.rejectAllHunks', async () => {
+    vscode.commands.registerCommand('sideink.rejectAllHunks', async () => {
       const editor = vscode.window.activeTextEditor;
       if (!editor || editor.document.uri.scheme !== 'file') return;
       const snap = engine.computeDocumentSnapshot(editor.document);
       if (!snap || snap.hunks.length === 0) return;
       const ok = await vscode.window.showWarningMessage(
-        `Revert all ${snap.hunks.length} tracked change(s) back to baseline? (Current text is auto-saved as a checkpoint.)`,
+        `Revert all ${snap.hunks.length} tracked change(s) back to baseline? (Current text is auto-saved as a compressed checkpoint.)`,
         'Revert All',
         'Cancel',
       );
       if (ok !== 'Revert All') return;
-      const store = engine.getStore(snap.workspaceRoot);
+      const { store } = engine.getStoreForFile(snap.workspaceRoot, snap.absPath);
       store.recordCheckpoint(snap.absPath, editor.document.getText(), 'human', 'Backup before Reject All');
-      const fullRange = new vscode.Range(
-        editor.document.positionAt(0),
-        editor.document.positionAt(editor.document.getText().length),
-      );
+      const minEdit = computeMinimalEditRange(editor.document.getText(), snap.baseline.baselineContent);
+      if (!minEdit) return;
       const edit = new vscode.WorkspaceEdit();
-      edit.replace(editor.document.uri, fullRange, snap.baseline.baselineContent);
+      edit.replace(
+        editor.document.uri,
+        new vscode.Range(editor.document.positionAt(minEdit.start), editor.document.positionAt(minEdit.end)),
+        minEdit.insert,
+      );
       await vscode.workspace.applyEdit(edit);
       refreshEditor(editor);
     }),
 
-    vscode.commands.registerCommand('markreview.applyProposal', async (absPath: string, proposalId: string) => {
+    vscode.commands.registerCommand('sideink.applyProposal', async (absPath: string, proposalId: string) => {
       const wsRoot = engine.resolveWorkspaceRoot(absPath);
-      const store = engine.getStore(wsRoot);
+      const { store } = engine.getStoreForFile(wsRoot, absPath);
       const prop = store.listProposals(absPath, 'pending').find((p) => p.id === proposalId);
       if (!prop) return;
       const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(absPath));
       const text = doc.getText();
       const idx = prop.oldText ? text.indexOf(prop.oldText) : doc.offsetAt(new vscode.Position(Math.max(0, prop.lineHint - 1), 0));
       if (idx === -1) {
-        void vscode.window.showWarningMessage('MarkReview: Original text for AI proposal no longer matches document.');
+        void vscode.window.showWarningMessage('Sideink: Original text for AI proposal no longer matches document.');
         return;
       }
       const edit = new vscode.WorkspaceEdit();
@@ -725,52 +762,55 @@ export function activate(context: vscode.ExtensionContext): void {
       refreshEditor();
     }),
 
-    vscode.commands.registerCommand('markreview.dismissProposal', (absPath: string, proposalId: string) => {
+    vscode.commands.registerCommand('sideink.dismissProposal', (absPath: string, proposalId: string) => {
       const wsRoot = engine.resolveWorkspaceRoot(absPath);
-      engine.getStore(wsRoot).updateProposalStatus(absPath, proposalId, 'rejected');
+      engine.getStoreForFile(wsRoot, absPath).store.updateProposalStatus(absPath, proposalId, 'rejected');
       refreshEditor();
     }),
 
-    vscode.commands.registerCommand('markreview.annotateFigure', async (absPath?: string, rawSrc?: string, lineHint?: number) => {
+    vscode.commands.registerCommand('sideink.annotateFigure', async (absPath?: string, rawSrc?: string, lineHint?: number, page?: number) => {
       const editor = vscode.window.activeTextEditor;
       const docPath = absPath || editor?.document.uri.fsPath;
       if (!docPath) return;
       const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(docPath));
-      const snap = engine.computeDocumentSnapshot(doc);
+      const snap = engine.computeDocumentSnapshot(doc, { refreshFigures: true });
       if (!snap) return;
 
       let chosenSrc = rawSrc;
       let chosenLine = lineHint || (editor ? editor.selection.active.line + 1 : 1);
+      let chosenPage = page;
       if (!chosenSrc) {
         const candidates =
           snap.format === 'latex'
-            ? snap.texFigures.map((f) => ({ label: f.rawSrc, line: f.line }))
-            : engine.extractMarkdownFigures(snap.content).map((f) => ({ label: f.rawSrc, line: f.line }));
+            ? snap.texFigures.map((f) => ({ label: f.rawSrc, line: f.line, page: f.page }))
+            : engine.extractMarkdownFigures(snap.content).map((f) => ({ label: f.rawSrc, line: f.line, page: undefined }));
         if (candidates.length === 0) {
-          void vscode.window.showInformationMessage('MarkReview: No local figures detected in this document.');
+          void vscode.window.showInformationMessage('Sideink: No local figures detected in this document.');
           return;
         }
         if (candidates.length === 1) {
           chosenSrc = candidates[0].label;
           chosenLine = candidates[0].line;
+          chosenPage = candidates[0].page;
         } else {
           const picked = await vscode.window.showQuickPick(
-            candidates.map((c) => ({ label: c.label, description: `Line ${c.line}`, line: c.line })),
+            candidates.map((c) => ({ label: c.label, description: `Line ${c.line}`, line: c.line, page: c.page })),
             { placeHolder: 'Select a figure to box-annotate' },
           );
           if (!picked) return;
           chosenSrc = picked.label;
           chosenLine = picked.line;
+          chosenPage = picked.page;
         }
       }
 
       const resolvedImg = engine.resolveFigureAbsPath(snap.absPath, snap.workspaceRoot, chosenSrc, snap.texGraph);
       if (!resolvedImg) {
-        void vscode.window.showWarningMessage(`MarkReview: Could not resolve figure "${chosenSrc}" inside workspace.`);
+        void vscode.window.showWarningMessage(`Sideink: Could not resolve figure "${chosenSrc}" inside workspace.`);
         return;
       }
 
-      const store = engine.getStore(snap.workspaceRoot);
+      const { store } = engine.getStoreForFile(snap.workspaceRoot, snap.absPath);
       const figThreads: ReviewThreadV2[] = snap.threads.filter(
         (t) => t.anchor.kind === 'figure' && t.anchor.src === chosenSrc,
       );
@@ -782,13 +822,14 @@ export function activate(context: vscode.ExtensionContext): void {
         lineHint: chosenLine,
         sectionPath: '',
         defaultAuthor: engine.getDefaultAuthor(),
+        page: chosenPage,
         store,
         existingThreads: figThreads,
-        onSaved: () => refreshEditor(),
+        onSaved: () => refreshEditor(undefined, { refreshFigures: true, forceDisk: true }),
       });
     }),
 
-    vscode.commands.registerCommand('markreview.openWordReviewView', () => {
+    vscode.commands.registerCommand('sideink.openWordReviewView', () => {
       const editor = vscode.window.activeTextEditor;
       if (!editor) return;
       const snap = engine.computeDocumentSnapshot(editor.document);
@@ -798,7 +839,7 @@ export function activate(context: vscode.ExtensionContext): void {
         (line) => jumpToLine(editor, line),
         (action, hunkId) => {
           void vscode.commands.executeCommand(
-            action === 'accept' ? 'markreview.acceptHunk' : 'markreview.rejectHunk',
+            action === 'accept' ? 'sideink.acceptHunk' : 'sideink.rejectHunk',
             snap.absPath,
             hunkId,
           );
@@ -806,19 +847,18 @@ export function activate(context: vscode.ExtensionContext): void {
       );
     }),
 
-    vscode.commands.registerCommand('markreview.jumpToPdf', async () => {
-      // Bridge cleanly to LaTeX Workshop SyncTeX if installed!
+    vscode.commands.registerCommand('sideink.jumpToPdf', async () => {
       const cmds = await vscode.commands.getCommands(true);
       if (cmds.includes('latex-workshop.synctex')) {
         await vscode.commands.executeCommand('latex-workshop.synctex');
       } else {
         void vscode.window.showInformationMessage(
-          'MarkReview: Install "LaTeX Workshop" extension to jump from .tex directly to compiled PDF via SyncTeX.',
+          'Sideink: Install "LaTeX Workshop" extension to jump from .tex directly to compiled PDF via SyncTeX.',
         );
       }
     }),
 
-    vscode.commands.registerCommand('markreview.copyNotesForAi', async (absPath?: string) => {
+    vscode.commands.registerCommand('sideink.copyNotesForAi', async (absPath?: string) => {
       const editor = vscode.window.activeTextEditor;
       const target = absPath || editor?.document.uri.fsPath;
       const wsRoot = target
@@ -827,95 +867,110 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!wsRoot) return;
       const prompt = engine.buildAiPromptFromWorkspace(wsRoot, target);
       if (prompt.count === 0) {
-        void vscode.window.showInformationMessage('MarkReview: No open review comments to copy.');
+        void vscode.window.showInformationMessage('Sideink: No open review comments to copy.');
         return;
       }
       await vscode.env.clipboard.writeText(prompt.text);
-      void vscode.window.showInformationMessage(`MarkReview: Copied ${prompt.count} open comment(s) for your AI agent.`);
+      void vscode.window.showInformationMessage(`Sideink: Copied ${prompt.count} open comment(s) for your AI agent.`);
     }),
 
-    vscode.commands.registerCommand('markreview.toggleSoftWrapDiff', async () => {
-      const cfg = vscode.workspace.getConfiguration('markreview');
+    vscode.commands.registerCommand('sideink.toggleSoftWrapDiff', async () => {
+      const cfg = vscode.workspace.getConfiguration('sideink');
       const next = !cfg.get<boolean>('softWrapDiff', true);
       await cfg.update('softWrapDiff', next, vscode.ConfigurationTarget.Workspace);
       refreshEditor();
-      void vscode.window.showInformationMessage(`MarkReview: Soft-Wrap Normalized Diff ${next ? 'ON' : 'OFF'}.`);
+      void vscode.window.showInformationMessage(`Sideink: Soft-Wrap Normalized Diff ${next ? 'ON' : 'OFF'}.`);
     }),
 
-    vscode.commands.registerCommand('markreview.migrateLegacySidecar', () => {
+    vscode.commands.registerCommand('sideink.migrateLegacySidecar', () => {
       const editor = vscode.window.activeTextEditor;
       if (!editor || editor.document.uri.scheme !== 'file') return;
       const wsRoot = engine.resolveWorkspaceRoot(editor.document.uri.fsPath);
-      const store = engine.getStore(wsRoot);
+      const { store } = engine.getStoreForFile(wsRoot, editor.document.uri.fsPath);
       const res = store.migrateLegacyMdReview(editor.document.uri.fsPath);
       if (res.migratedThreads === 0 && !res.migratedBaseline) {
-        void vscode.window.showInformationMessage('MarkReview: No unmigrated legacy .md-review/ data found for this file.');
+        void vscode.window.showInformationMessage('Sideink: No unmigrated legacy .md-review/ or .markreview/ data found.');
       } else {
-        refreshEditor(editor);
+        refreshEditor(editor, { forceDisk: true });
         void vscode.window.showInformationMessage(
-          `MarkReview: Migrated ${res.migratedThreads} comment thread(s)${res.migratedBaseline ? ' + baseline' : ''} into ${store.sidecarDirName}/ v2.`,
+          `Sideink: Migrated ${res.migratedThreads} comment thread(s)${res.migratedBaseline ? ' + baseline' : ''} into ${store.sidecarDirName}/.`,
         );
       }
     }),
 
-    vscode.commands.registerCommand('markreview.configureMcpBridge', async () => {
-      const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-      if (!wsRoot) {
-        void vscode.window.showWarningMessage('MarkReview: Open a workspace folder first to write .vscode/mcp.json.');
+    // P0-6: Multi-host MCP config bridge supporting VS Code, Cursor & Claude Code!
+    vscode.commands.registerCommand('sideink.configureMcpBridge', async () => {
+      if (!vscode.workspace.isTrusted) {
+        void vscode.window.showWarningMessage('Sideink: Trust this workspace before writing MCP configuration files.');
         return;
       }
-      const mcpPath = path.join(wsRoot, '.vscode', 'mcp.json');
+      const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      if (!wsRoot) {
+        void vscode.window.showWarningMessage('Sideink: Open a workspace folder first to write MCP configuration.');
+        return;
+      }
+      const target = await vscode.window.showQuickPick(
+        [
+          { label: 'VS Code (.vscode/mcp.json)', relPath: '.vscode/mcp.json', rootKey: 'servers' as const, includeType: true },
+          { label: 'Cursor (.cursor/mcp.json)', relPath: '.cursor/mcp.json', rootKey: 'mcpServers' as const, includeType: false },
+          { label: 'Claude Code (.mcp.json)', relPath: '.mcp.json', rootKey: 'mcpServers' as const, includeType: false },
+        ],
+        { placeHolder: 'Select AI client config file to add Sideink MCP server ("npx -y sideink")' },
+      );
+      if (!target) return;
+
+      const mcpPath = path.join(wsRoot, target.relPath);
       const choice = await vscode.window.showInformationMessage(
-        `Add MarkReview stdio MCP server ("npx -y markreview") to ${path.relative(wsRoot, mcpPath)}?`,
+        `Write Sideink stdio MCP entry ("npx -y sideink") into ${target.relPath}?`,
         { modal: true },
         'Write Workspace Config',
       );
       if (choice !== 'Write Workspace Config') return;
 
-      let existing: { servers?: Record<string, unknown> } = {};
+      let existing: Record<string, unknown> = {};
       if (fs.existsSync(mcpPath)) {
         try {
-          existing = JSON.parse(fs.readFileSync(mcpPath, 'utf8')) as { servers?: Record<string, unknown> };
+          existing = JSON.parse(fs.readFileSync(mcpPath, 'utf8')) as Record<string, unknown>;
         } catch {
           existing = {};
         }
       }
-      existing.servers = {
-        ...(existing.servers || {}),
-        markreview: {
-          type: 'stdio',
-          command: 'npx',
-          args: ['-y', 'markreview'],
-        },
-      };
+      const mapObj = (existing[target.rootKey] && typeof existing[target.rootKey] === 'object'
+        ? existing[target.rootKey]
+        : {}) as Record<string, unknown>;
+      mapObj.sideink = target.includeType
+        ? { type: 'stdio', command: 'npx', args: ['-y', 'sideink'] }
+        : { command: 'npx', args: ['-y', 'sideink'] };
+      existing[target.rootKey] = mapObj;
+
       fs.mkdirSync(path.dirname(mcpPath), { recursive: true });
       fs.writeFileSync(mcpPath, JSON.stringify(existing, null, 2) + '\n', 'utf8');
-      void vscode.window.showInformationMessage('MarkReview: Configured .vscode/mcp.json for AI agents.');
+      void vscode.window.showInformationMessage(`Sideink: Configured ${target.relPath} for AI agents.`);
     }),
 
-    vscode.commands.registerCommand('markreview.refreshStream', () => {
+    vscode.commands.registerCommand('sideink.refreshStream', () => {
       engine.invalidateCaches();
-      refreshEditor();
+      refreshEditor(undefined, { refreshFigures: true, forceDisk: true });
     }),
 
-    vscode.commands.registerCommand('markreview.quickMenu', async () => {
+    vscode.commands.registerCommand('sideink.quickMenu', async () => {
       const items = [
-        { label: '$(comment) Add Comment on Selection (Alt+M)', cmd: 'markreview.addComment' },
-        { label: '$(file-media) Box-Annotate Figure', cmd: 'markreview.annotateFigure' },
-        { label: '$(open-preview) Open Read-Only Word Review View (.md)', cmd: 'markreview.openWordReviewView' },
-        { label: '$(pin) Set Current Document as New Baseline', cmd: 'markreview.lockBaseline' },
-        { label: '$(check-all) Accept All Tracked Changes', cmd: 'markreview.acceptAllHunks' },
-        { label: '$(clear-all) Reject All Tracked Changes', cmd: 'markreview.rejectAllHunks' },
-        { label: '$(copy) Copy Open Comments for AI Agent', cmd: 'markreview.copyNotesForAi' },
-        { label: '$(plug) Configure Workspace AI MCP Bridge', cmd: 'markreview.configureMcpBridge' },
-        { label: '$(arrow-swap) Migrate Legacy .md-review/ to .markreview/ v2', cmd: 'markreview.migrateLegacySidecar' },
+        { label: '$(comment) Add Comment on Selection (Alt+M)', cmd: 'sideink.addComment' },
+        { label: '$(file-media) Box-Annotate Figure', cmd: 'sideink.annotateFigure' },
+        { label: '$(open-preview) Open Read-Only Word Review View (.md)', cmd: 'sideink.openWordReviewView' },
+        { label: '$(pin) Set Current Document as New Baseline', cmd: 'sideink.lockBaseline' },
+        { label: '$(check-all) Accept All Tracked Changes', cmd: 'sideink.acceptAllHunks' },
+        { label: '$(clear-all) Reject All Tracked Changes', cmd: 'sideink.rejectAllHunks' },
+        { label: '$(copy) Copy Open Comments for AI Agent', cmd: 'sideink.copyNotesForAi' },
+        { label: '$(plug) Configure AI MCP Bridge (VS Code / Cursor / Claude Code)', cmd: 'sideink.configureMcpBridge' },
+        { label: '$(arrow-swap) Migrate Legacy .md-review/ or .markreview/ to .sideink/', cmd: 'sideink.migrateLegacySidecar' },
       ];
-      const pick = await vscode.window.showQuickPick(items, { placeHolder: 'MarkReview Quick Actions' });
+      const pick = await vscode.window.showQuickPick(items, { placeHolder: 'Sideink Quick Actions' });
       if (pick) void vscode.commands.executeCommand(pick.cmd);
     }),
   );
 
-  // ==================== Optional VS Code Native MCP Server Definition Provider ====================
+  // ==================== Optional VS Code Native MCP Provider ====================
   const lmAny = (vscode as unknown as {
     lm?: {
       registerMcpServerDefinitionProvider?: (id: string, provider: unknown) => vscode.Disposable;
@@ -923,16 +978,16 @@ export function activate(context: vscode.ExtensionContext): void {
   }).lm;
   if (
     lmAny?.registerMcpServerDefinitionProvider &&
-    vscode.workspace.getConfiguration('markreview').get<boolean>('autoRegisterMcp', false)
+    vscode.workspace.getConfiguration('sideink').get<boolean>('autoRegisterMcp', false)
   ) {
     try {
       context.subscriptions.push(
-        lmAny.registerMcpServerDefinitionProvider('markreview.mcpProvider', {
+        lmAny.registerMcpServerDefinitionProvider('sideink.mcpProvider', {
           provideMcpServerDefinitions: () => [
             {
-              label: 'MarkReview',
+              label: 'Sideink',
               command: 'npx',
-              args: ['-y', 'markreview'],
+              args: ['-y', 'sideink'],
             },
           ],
         }),
@@ -942,24 +997,39 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   }
 
-  // ==================== Debounced Listeners & Passive 32-Step Checkpoints ====================
+  // ==================== Zero-I/O Typing Debounce + FileSystemWatcher + Passive Checkpoints ====================
   let editTimer: NodeJS.Timeout | null = null;
-  const scheduleRefresh = (editor?: vscode.TextEditor) => {
+  let lastDiffMs = 20;
+  const scheduleRefresh = (editor?: vscode.TextEditor, options?: { refreshFigures?: boolean; forceDisk?: boolean }) => {
     if (editTimer) clearTimeout(editTimer);
-    editTimer = setTimeout(() => refreshEditor(editor), 180);
+    const delay = Math.max(180, Math.min(800, Math.round(lastDiffMs * 4)));
+    editTimer = setTimeout(() => {
+      const t0 = Date.now();
+      refreshEditor(editor, options);
+      lastDiffMs = Date.now() - t0;
+    }, delay);
   };
 
-  const sidecarWatcher = vscode.workspace.createFileSystemWatcher('**/{.markreview,_markreview}/{threads,proposals}/*.json');
-  sidecarWatcher.onDidCreate(() => scheduleRefresh());
-  sidecarWatcher.onDidChange(() => scheduleRefresh());
-  sidecarWatcher.onDidDelete(() => scheduleRefresh());
+  const sidecarWatcher = vscode.workspace.createFileSystemWatcher('**/{.sideink,_sideink}/{threads,proposals}/*.json');
+  const onExternalSidecarChange = () => {
+    engine.invalidateCaches();
+    scheduleRefresh(undefined, { forceDisk: true });
+  };
+  sidecarWatcher.onDidCreate(onExternalSidecarChange);
+  sidecarWatcher.onDidChange(onExternalSidecarChange);
+  sidecarWatcher.onDidDelete(onExternalSidecarChange);
 
   context.subscriptions.push(
     sidecarWatcher,
-    vscode.window.onDidChangeActiveTextEditor((ed) => refreshEditor(ed)),
+    vscode.window.onDidChangeActiveTextEditor((ed) => refreshEditor(ed, { refreshFigures: true })),
+    vscode.window.onDidChangeTextEditorSelection(() => {
+      const mode = vscode.workspace.getConfiguration('sideink').get<string>('codeLensMode', 'cursor');
+      if (mode === 'cursor') codeLensEmitter.fire();
+    }),
     vscode.workspace.onDidChangeTextDocument((ev) => {
       if (vscode.window.activeTextEditor?.document === ev.document) {
-        scheduleRefresh(vscode.window.activeTextEditor);
+        // P0-2: Typing path does ZERO figure stat/hash disk I/O and reuses cached threads!
+        scheduleRefresh(vscode.window.activeTextEditor, { refreshFigures: false, forceDisk: false });
       }
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
@@ -967,29 +1037,29 @@ export function activate(context: vscode.ExtensionContext): void {
       const ext = path.extname(doc.uri.fsPath).toLowerCase();
       if (['.md', '.markdown', '.mdx', '.tex', '.ltx'].includes(ext)) {
         const wsRoot = engine.resolveWorkspaceRoot(doc.uri.fsPath);
-        engine.getStore(wsRoot).recordCheckpoint(doc.uri.fsPath, doc.getText(), 'human', 'Saved document');
-        refreshEditor();
+        engine.getStoreForFile(wsRoot, doc.uri.fsPath).store.recordCheckpoint(doc.uri.fsPath, doc.getText(), 'human', 'Saved document');
+        refreshEditor(undefined, { refreshFigures: true });
       }
     }),
     { dispose: () => wordPreview.dispose() },
   );
 
-  // Check if active doc has legacy `.md-review/` on first open (non-intrusive hint)
+  // Initial open: check legacy `.md-review/` migration hint gently
   const initialEditor = vscode.window.activeTextEditor;
   if (initialEditor && initialEditor.document.uri.scheme === 'file') {
     const abs = initialEditor.document.uri.fsPath;
-    if (MarkReviewProtocolStore.readLegacyMdReviewSidecar(abs)) {
+    if (SideinkProtocolStore.readLegacyMdReviewSidecar(abs)) {
       const wsRoot = engine.resolveWorkspaceRoot(abs);
-      const store = engine.getStore(wsRoot);
+      const { store } = engine.getStoreForFile(wsRoot, abs);
       if (store.listThreads(abs).length === 0) {
         void vscode.window
-          .showInformationMessage('MarkReview detected legacy .md-review/ comments for this file.', 'Migrate to .markreview/ v2')
+          .showInformationMessage('Sideink detected legacy .md-review/ comments for this file.', 'Migrate to .sideink/')
           .then((pick) => {
-            if (pick) void vscode.commands.executeCommand('markreview.migrateLegacySidecar');
+            if (pick) void vscode.commands.executeCommand('sideink.migrateLegacySidecar');
           });
       }
     }
-    refreshEditor(initialEditor);
+    refreshEditor(initialEditor, { refreshFigures: true });
   }
 }
 

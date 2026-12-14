@@ -55,6 +55,21 @@ declare module 'obsidian' {
 
   export interface EventRef {}
 
+  export class Component {
+    onload(): void;
+    onunload(): void;
+  }
+
+  export class MarkdownRenderer {
+    static render(
+      app: App,
+      markdown: string,
+      el: HTMLElement,
+      sourcePath: string,
+      component: Component,
+    ): Promise<void>;
+  }
+
   export class Workspace {
     getActiveFile(): TFile | null;
     getActiveViewOfType<T>(type: new (...args: never[]) => T): T | null;
@@ -75,7 +90,7 @@ declare module 'obsidian' {
     constructor(message: string, timeout?: number);
   }
 
-  export class ItemView {
+  export class ItemView extends Component {
     app: App;
     leaf: WorkspaceLeaf;
     containerEl: HTMLElement;
@@ -114,7 +129,7 @@ declare module 'obsidian' {
     display(): void;
   }
 
-  export class Plugin {
+  export class Plugin extends Component {
     app: App;
     manifest: PluginManifest;
     constructor(app: App, manifest: PluginManifest);

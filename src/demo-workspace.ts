@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { getSidecarPath, saveSidecar, type ReviewSidecarData } from './review-store.js';
+import { saveSidecar, type ReviewSidecarData } from './review-store.js';
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
@@ -26,7 +26,7 @@ function pngChunk(type: string, data: Buffer): Buffer {
 
 /**
  * Generates a crisp, self-contained 640x360 PNG benchmark bar chart using only node:zlib
- * so `npx markreview --demo` has zero binary assets or third-party dependencies.
+ * so `npx sideink --demo` has zero binary assets or third-party dependencies.
  */
 function buildDemoChartPng(): Buffer {
   const width = 640;
@@ -162,7 +162,7 @@ where $\\Omega_{\\text{anchor}}$ penalizes split tokens inside inline math or ci
 
 ## 2. Empirical Results
 
-| Benchmark Setting | Baseline (ms) | MarkReview (ms) | Anchor Drift |
+| Benchmark Setting | Baseline (ms) | Sideink (ms) | Anchor Drift |
 | --- | ---: | ---: | ---: |
 | 10k-word Markdown | 142.0 | 18.4 | 0.0% |
 | 50k-word Thesis | 685.0 | 64.2 | 0.0% |
@@ -183,7 +183,7 @@ date: "2026"
 
 ## Abstract
 
-Modern scientific manuscripts are increasingly co-authored with AI coding agents in plain-text Markdown and LaTeX repositories [@vaswani2017attention]. However, raw Git diffs lack paragraph-level margin comments, live Word-style Track Changes, and visual figure annotations. We introduce MarkReview, a zero-pollution review sidecar that keeps source files pristine while accelerating human-in-the-loop revisions.
+Modern scientific manuscripts are increasingly co-authored with AI coding agents in plain-text Markdown and LaTeX repositories [@vaswani2017attention]. However, raw Git diffs lack paragraph-level margin comments, live Word-style Track Changes, and visual figure annotations. We introduce Sideink, a zero-pollution review sidecar that keeps source files pristine while accelerating human-in-the-loop revisions.
 
 ## 1. Method
 
@@ -195,7 +195,7 @@ where $\\Omega_{\\text{anchor}}$ penalizes split tokens inside inline math, CJK 
 
 ## 2. Empirical Results
 
-| Benchmark Setting | Baseline (ms) | MarkReview (ms) | Anchor Drift |
+| Benchmark Setting | Baseline (ms) | Sideink (ms) | Anchor Drift |
 | --- | ---: | ---: | ---: |
 | 10k-word Markdown | 142.0 | 18.4 | 0.0% |
 | 50k-word Thesis | 685.0 | 64.2 | 0.0% |
@@ -229,7 +229,7 @@ export interface DemoWorkspaceInfo {
 }
 
 export function createDemoWorkspace(): DemoWorkspaceInfo {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'markreview-demo-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sideink-demo-'));
   const figuresDir = path.join(root, 'figures');
   fs.mkdirSync(figuresDir, { recursive: true });
 
@@ -321,8 +321,7 @@ export function createDemoWorkspace(): DemoWorkspaceInfo {
     ],
   };
 
-  // Ensure sidecar dir exists and persist cleanly
-  fs.mkdirSync(path.dirname(getSidecarPath(filePath)), { recursive: true });
+  // Persist cleanly into unified `.sideink/` Protocol v2 store!
   saveSidecar(filePath, sidecar);
 
   return { workspaceRoot: root, filePath };

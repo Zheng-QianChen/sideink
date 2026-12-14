@@ -1,16 +1,16 @@
-# MarkReview for Obsidian (Desktop)
+# Sideink for Obsidian (Desktop)
 
-Ultra-light Word-style Track Changes, zero-pollution margin comments (`.markreview/` or `_markreview/` Protocol v2), dedicated **AI Commenter** threads, and an isolated Read-Only Word Review Leaf for Human <-> AI co-editing in Obsidian.
+Ultra-light Word-style Track Changes, zero-pollution margin comments (`.sideink/` or `_sideink/`), dedicated **AI Commenter** threads, and an isolated Read-Only Word Review Leaf rendered with Obsidian's native `MarkdownRenderer` (native MathJax, local images, wikilinks & Callouts).
 
-## Why It Stays Fast & Lightweight
+## Why It Stays Fast & Store-Safe
 
-- **Zero second CodeMirror 6**: Uses Obsidian's native editor + lightweight `ItemView` sidebar (~86 KiB `main.js`).
-- **Zero resident daemons / zero SQLite / zero open ports**: Plain atomic JSON sidecar files (`1 thread = 1 file`) that never corrupt under Git, Obsidian Sync, or iCloud.
-- **Obsidian Sync & iCloud Safe**: Defaults to non-dot `_markreview/` folder (configurable to `.markreview/` in plugin settings) so cloud sync services never silently skip hidden folders.
-- **Zero Theme Collisions**: All UI styles are strictly namespaced under `.mr-obs-*`.
+- **Zero `innerHTML` & zero second CodeMirror 6**: Pure DOM APIs + Obsidian's built-in `MarkdownRenderer` (~45 KiB `main.js`).
+- **Zero resident daemons / zero SQLite / zero open ports**: Plain atomic JSON sidecar files (`1 thread = 1 file`) with locks safely in `os.tmpdir()`.
+- **Obsidian Sync & iCloud Safe**: Automatically reuses `.sideink/` if initialized by VS Code/MCP, or defaults to non-dot `_sideink/` for new Obsidian vaults.
+- **Zero Theme Collisions**: All UI styles are strictly isolated under `.si-obs-*`.
 
 ## Installation
 
-1. Download `obsidian-markreview-0.8.0.zip` from [GitHub Releases](https://github.com/Zheng-QianChen/markreview/releases).
-2. Extract `main.js`, `manifest.json`, and `styles.css` into `<your-vault>/.obsidian/plugins/markreview/`.
-3. Enable **MarkReview** in **Settings -> Community plugins**.
+1. Download `sideink-obsidian-0.9.0.zip` from [GitHub Releases](https://github.com/Zheng-QianChen/sideink/releases).
+2. Extract `main.js`, `manifest.json`, and `styles.css` into `<your-vault>/.obsidian/plugins/sideink/`.
+3. Enable **Sideink** in **Settings -> Community plugins**.

@@ -30,5 +30,5 @@ const gzKiB = (gzBytes.length / 1024).toFixed(1);
 console.log(`[build-core] Built packages/core/dist/index.js (${rawKiB} KiB raw / ${gzKiB} KiB gzip)`);
 
 if (gzBytes.length > 60 * 1024) {
-  throw new Error(`@markreview/core exceeded 60 KiB gzip budget (${gzKiB} KiB)!`);
+  throw new Error(`@sideink/core exceeded 60 KiB gzip budget (${gzKiB} KiB)!`);
 }

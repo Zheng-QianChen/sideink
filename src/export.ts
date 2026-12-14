@@ -155,7 +155,7 @@ export async function detectPythonDocxEnv(forceRefresh = false): Promise<PythonD
     installHint:
       process.platform === 'win32'
         ? 'py -3 -m pip install --user python-docx'
-        : 'uv pip install python-docx  (or python3 -m venv ~/.markreview-venv && ~/.markreview-venv/bin/pip install python-docx)',
+        : 'uv pip install python-docx  (or python3 -m venv ~/.sideink-venv && ~/.sideink-venv/bin/pip install python-docx)',
   };
   return cachedPythonEnv;
 }
@@ -260,7 +260,7 @@ export async function exportPaperToDocx(
     includeComments,
     includeResolved,
     includeTrackChanges: revisions.length > 0,
-    trackAuthor: 'MarkReview',
+    trackAuthor: 'Sideink',
     trackDateIso: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
   });
 
@@ -826,7 +826,7 @@ export function exportPaperToLatex(
   if (unattached.length > 0) {
     out.push('');
     out.push('% ============================================================');
-    out.push(`% MarkReview 未定位批注汇总 (${unattached.length} 条)`);
+    out.push(`% Sideink 未定位批注汇总 (${unattached.length} 条)`);
     out.push('% ============================================================');
     out.push(...formatLatexAnchoredComments(unattached, latexCommentStyle));
   }

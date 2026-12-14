@@ -1,17 +1,17 @@
 {
-  "name": "markreview",
-  "version": "0.8.0",
-  "mcpName": "io.github.Zheng-QianChen/markreview",
-  "description": "MarkReview — Word-style academic Markdown live reviewer & MCP App for AI agents (Antigravity, Cursor, Codex, ZCode, DSH): Obsidian Live Preview, live Track Changes, clean sidecar comments, offline KaTeX, and Word (.docx) / LaTeX (.tex) export with native annotations.",
+  "name": "sideink",
+  "version": "0.9.0",
+  "mcpName": "io.github.Zheng-QianChen/sideink",
+  "description": "Sideink — Word-style Track Changes, margin comments & AI review for Markdown and LaTeX, with zero source pollution.",
   "license": "MIT",
   "author": "Zheng-QianChen",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Zheng-QianChen/markreview.git"
+    "url": "git+https://github.com/Zheng-QianChen/sideink.git"
   },
-  "homepage": "https://github.com/Zheng-QianChen/markreview#readme",
+  "homepage": "https://github.com/Zheng-QianChen/sideink#readme",
   "bugs": {
-    "url": "https://github.com/Zheng-QianChen/markreview/issues"
+    "url": "https://github.com/Zheng-QianChen/sideink/issues"
   },
   "type": "module",
   "keywords": [
@@ -38,8 +38,8 @@
     "node": ">=20.0.0"
   },
   "bin": {
-    "markreview": "dist/server.mjs",
-    "markreview-mcp": "dist/server.mjs"
+    "sideink": "dist/server.mjs",
+    "sideink-mcp": "dist/server.mjs"
   },
   "files": [
     "dist/server.mjs",
@@ -79,6 +79,7 @@
     "@types/katex": "^0.16.8",
     "@types/node": "^26.6.12",
     "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.2",
     "diff": "^7.0.0",
     "esbuild": "^0.25.0",
     "katex": "^0.16.21",

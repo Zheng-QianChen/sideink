@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as vscode from 'vscode';
 import {
-  MarkReviewProtocolStore,
+  SideinkProtocolStore,
   buildTexProjectGraph,
   computeRevisionsV3,
   detectDocumentFormat,
@@ -26,6 +26,7 @@ export interface DocumentReviewSnapshot {
   absPath: string;
   workspaceRoot: string;
   format: DocumentFormat;
+  docVersion: number;
   content: string;
   baseline: DocumentBaselineV2;
   hunks: RevisionHunkV3[];
@@ -35,28 +36,29 @@ export interface DocumentReviewSnapshot {
   texGraph: TexProjectGraph | null;
   texFigures: TexFigureRef[];
   bibliography: Record<string, BibCitationEntry>;
+  conflictBothDirs: boolean;
 }
 
 const IMAGE_LINE_MD_RE = /!\[[^\]]*\]\((?:<([^>\n]+)>|([^\n)]+?))(?:\s+["'][^"']*["'])?\)|!\[\[([^\]|\n]+?)(?:\|[^\]]*)?\]\]|<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/i;
 
 export class VsCodeReviewEngine {
-  private stores = new Map<string, MarkReviewProtocolStore>();
+  private stores = new Map<string, SideinkProtocolStore>();
   private texGraphCache = new Map<string, { at: number; graph: TexProjectGraph }>();
   private bibCache = new Map<string, { at: number; bib: Record<string, BibCitationEntry> }>();
 
-  getSidecarDirName(): SidecarDirName {
-    const cfg = vscode.workspace.getConfiguration('markreview');
-    const val = cfg.get<string>('sidecarDir', '.markreview');
-    return val === '_markreview' ? '_markreview' : '.markreview';
+  getPreferredSidecarDirName(): SidecarDirName {
+    const cfg = vscode.workspace.getConfiguration('sideink');
+    const val = cfg.get<string>('sidecarDir', '.sideink');
+    return val === '_sideink' ? '_sideink' : '.sideink';
   }
 
   getSoftWrapEnabled(format: DocumentFormat): boolean {
-    const cfg = vscode.workspace.getConfiguration('markreview');
+    const cfg = vscode.workspace.getConfiguration('sideink');
     return cfg.get<boolean>('softWrapDiff', format === 'latex');
   }
 
   getDefaultAuthor(): string {
-    const cfg = vscode.workspace.getConfiguration('markreview');
+    const cfg = vscode.workspace.getConfiguration('sideink');
     return (cfg.get<string>('authorName', 'Author') || 'Author').trim();
   }
 
@@ -67,32 +69,36 @@ export class VsCodeReviewEngine {
     return path.dirname(path.resolve(absFilePath));
   }
 
-  getStore(workspaceRoot: string): MarkReviewProtocolStore {
-    const dirName = this.getSidecarDirName();
-    const key = `${path.resolve(workspaceRoot).toLowerCase()}::${dirName}`;
-    let store = this.stores.get(key);
-    if (!store) {
-      store = new MarkReviewProtocolStore(workspaceRoot, dirName);
-      this.stores.set(key, store);
+  getStoreForFile(workspaceRoot: string, absFilePath?: string): { store: SideinkProtocolStore; conflictBothDirs: boolean } {
+    const preferred = this.getPreferredSidecarDirName();
+    const { store: fresh, resolved } = SideinkProtocolStore.forFile(workspaceRoot, absFilePath, preferred);
+    const key = `${resolved.workspaceRoot.toLowerCase()}::${resolved.sidecarDirName}`;
+    let cached = this.stores.get(key);
+    if (!cached) {
+      cached = fresh;
+      this.stores.set(key, cached);
     }
-    return store;
+    return { store: cached, conflictBothDirs: resolved.conflictBothDirs };
   }
 
   invalidateCaches(workspaceRoot?: string): void {
+    for (const s of this.stores.values()) s.invalidateMemoryCache();
     if (!workspaceRoot) {
       this.texGraphCache.clear();
       this.bibCache.clear();
       return;
     }
     const key = path.resolve(workspaceRoot).toLowerCase();
-    this.texGraphCache.delete(key);
+    for (const k of this.texGraphCache.keys()) {
+      if (k.startsWith(key)) this.texGraphCache.delete(k);
+    }
     this.bibCache.delete(key);
   }
 
   getTexProjectGraph(workspaceRoot: string, activeTexAbsPath?: string): TexProjectGraph {
     const key = `${path.resolve(workspaceRoot).toLowerCase()}::${(activeTexAbsPath || '').toLowerCase()}`;
     const hit = this.texGraphCache.get(key);
-    if (hit && Date.now() - hit.at < 8000) return hit.graph;
+    if (hit && Date.now() - hit.at < 12_000) return hit.graph;
     const graph = buildTexProjectGraph(workspaceRoot, activeTexAbsPath);
     this.texGraphCache.set(key, { at: Date.now(), graph });
     return graph;
@@ -105,11 +111,10 @@ export class VsCodeReviewEngine {
     const dir = path.dirname(activeFileAbs);
     const key = dir.toLowerCase();
     const hit = this.bibCache.get(key);
-    if (hit && Date.now() - hit.at < 10_000) return hit.bib;
+    if (hit && Date.now() - hit.at < 15_000) return hit.bib;
 
     const bib: Record<string, BibCitationEntry> = {};
-    const searchDirs = [dir, workspaceRoot];
-    for (const d of searchDirs) {
+    for (const d of [dir, workspaceRoot]) {
       try {
         for (const name of fs.readdirSync(d)) {
           if (!name.toLowerCase().endsWith('.bib')) continue;
@@ -165,7 +170,7 @@ export class VsCodeReviewEngine {
 
   extractMarkdownFigures(content: string): Array<{ rawSrc: string; line: number; startOffset: number; endOffset: number }> {
     const out: Array<{ rawSrc: string; line: number; startOffset: number; endOffset: number }> = [];
-    const lines = content.split('\n');
+    const lines = content.split(/\r?\n/);
     let offset = 0;
     for (let i = 0; i < lines.length; i++) {
       const m = IMAGE_LINE_MD_RE.exec(lines[i]);
@@ -185,14 +190,22 @@ export class VsCodeReviewEngine {
     return out;
   }
 
-  computeDocumentSnapshot(doc: vscode.TextDocument): DocumentReviewSnapshot | null {
+  /**
+   * Keystroke-safe snapshot builder (P0-2):
+   * - `refreshFigures` defaults to `false` on typing debounce (ZERO figure stat/hash disk I/O while typing!)
+   * - `store.listThreads()` uses in-memory cache keyed by directory mtimeMs (ZERO per-file JSON reads while typing!)
+   */
+  computeDocumentSnapshot(
+    doc: vscode.TextDocument,
+    options?: { refreshFigures?: boolean; forceDisk?: boolean },
+  ): DocumentReviewSnapshot | null {
     if (doc.uri.scheme !== 'file') return null;
     const absPath = doc.uri.fsPath;
     const ext = path.extname(absPath).toLowerCase();
     if (!['.md', '.markdown', '.mdx', '.tex', '.ltx'].includes(ext)) return null;
 
     const workspaceRoot = this.resolveWorkspaceRoot(absPath);
-    const store = this.getStore(workspaceRoot);
+    const { store, conflictBothDirs } = this.getStoreForFile(workspaceRoot, absPath);
     const format = detectDocumentFormat(absPath);
     const content = doc.getText();
     const baseline = store.loadOrInitBaseline(absPath, content);
@@ -207,10 +220,11 @@ export class VsCodeReviewEngine {
         : [];
     const bibliography = this.loadWorkspaceBibliography(workspaceRoot, absPath, texGraph);
 
-    // Refresh figure SHA-256 staleness via (path, mtimeMs, size) fast-path
-    store.refreshFigureStaleness(absPath, (src) => this.resolveFigureAbsPath(absPath, workspaceRoot, src, texGraph));
+    if (options?.refreshFigures) {
+      store.refreshFigureStaleness(absPath, (src) => this.resolveFigureAbsPath(absPath, workspaceRoot, src, texGraph));
+    }
 
-    const threads = store.listThreads(absPath);
+    const threads = store.listThreads(absPath, { forceDisk: Boolean(options?.forceDisk) });
     const resolvedAnchors = new Map<string, ResolvedAnchorResult>();
     for (const thr of threads) {
       resolvedAnchors.set(thr.id, resolveThreadAnchor(content, thr, hunks));
@@ -219,8 +233,9 @@ export class VsCodeReviewEngine {
 
     return {
       absPath,
-      workspaceRoot,
+      workspaceRoot: store.workspaceRoot,
       format,
+      docVersion: doc.version,
       content,
       baseline,
       hunks,
@@ -230,6 +245,7 @@ export class VsCodeReviewEngine {
       texGraph,
       texFigures,
       bibliography,
+      conflictBothDirs,
     };
   }
 
@@ -258,14 +274,12 @@ export class VsCodeReviewEngine {
   }
 
   buildAiPromptFromWorkspace(workspaceRoot: string, focusAbsPath?: string): { count: number; text: string } {
-    const store = this.getStore(workspaceRoot);
-    const allOpen = store
-      .listThreads(focusAbsPath)
-      .filter((t) => t.status === 'open');
+    const { store } = this.getStoreForFile(workspaceRoot, focusAbsPath);
+    const allOpen = store.listThreads(focusAbsPath).filter((t) => t.status === 'open');
     if (allOpen.length === 0) return { count: 0, text: '' };
 
     const lines: string[] = [
-      'Please revise the manuscript based on the following MarkReview sidecar review comments (.markreview/):',
+      `Please revise the manuscript based on the following Sideink review comments (${store.sidecarDirName}/):`,
       '',
     ];
     allOpen.forEach((t, idx) => {
@@ -276,9 +290,9 @@ export class VsCodeReviewEngine {
           a.shape === 'point'
             ? `point(${(a.x * 100).toFixed(1)}%, ${(a.y * 100).toFixed(1)}%)`
             : `rect(x=${(a.x * 100).toFixed(1)}%, y=${(a.y * 100).toFixed(1)}%, w=${(a.w * 100).toFixed(1)}%, h=${(a.h * 100).toFixed(1)}%)`;
-        lines.push(`   Figure: "${a.src}" | ${coord}${a.stale ? ' [STALE]' : ''}`);
+        lines.push(`   Figure: "${a.src}"${a.page ? ` (page ${a.page})` : ''} | ${coord}${a.stale ? ' [STALE]' : ''}`);
         if (a.annotatedSnapshotRelPath) {
-          lines.push(`   Boxed Snapshot: ${path.resolve(workspaceRoot, a.annotatedSnapshotRelPath)}`);
+          lines.push(`   Boxed Snapshot: ${path.resolve(store.workspaceRoot, a.annotatedSnapshotRelPath)}`);
         }
       } else {
         lines.push(`   Quote: "${t.quote.slice(0, 180)}"`);

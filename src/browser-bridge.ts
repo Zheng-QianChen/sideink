@@ -90,7 +90,7 @@ export class LocalBrowserBridge {
       srv.listen(0, '127.0.0.1', () => {
         const addr = srv.address();
         if (!addr || typeof addr === 'string') {
-          reject(new Error('Failed to bind local MarkReview loopback server'));
+          reject(new Error('Failed to bind local Sideink loopback server'));
           return;
         }
         this.server = srv;
@@ -128,7 +128,7 @@ export class LocalBrowserBridge {
       const qTok = parsedUrl.searchParams.get('token');
       if (!this.verifyToken(qTok)) {
         res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('Unauthorized: missing or invalid MarkReview session token');
+        res.end('Unauthorized: missing or invalid Sideink session token');
         return;
       }
 

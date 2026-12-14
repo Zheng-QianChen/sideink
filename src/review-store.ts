@@ -2,6 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { computeRevisions, matchRevisionHunk, tokenizeAcademic, type RevisionHunk } from './shared/diff-engine.js';
+import {
+  SideinkProtocolStore,
+  inferAuthorRole,
+  normalizeRelPath,
+  type ReviewThreadV2,
+  type ThreadAnchorV2,
+} from '../packages/core/src/index.js';
 
 export { computeRevisions, matchRevisionHunk, tokenizeAcademic, type RevisionHunk };
 
@@ -203,7 +210,7 @@ export function assertMarkdownPath(mdFilePath: string): string {
   const absPath = path.resolve(mdFilePath);
   const ext = path.extname(absPath).toLowerCase();
   if (!ALLOWED_MD_EXTS.has(ext)) {
-    throw new Error(`MarkReview only supports Markdown/LaTeX files (.md, .markdown, .mdx, .tex, .ltx); got: ${path.basename(absPath)}`);
+    throw new Error(`Sideink only supports Markdown/LaTeX files (.md, .markdown, .mdx, .tex, .ltx); got: ${path.basename(absPath)}`);
   }
   return absPath;
 }
@@ -392,19 +399,115 @@ export function recordOpenedFile(filePath: string, workspaceRoot?: string): void
   writeGlobalState(state);
 }
 
-export function getSidecarPath(mdFilePath: string): string {
+function resolveUnifiedStore(mdFilePath: string): SideinkProtocolStore {
   const abs = assertMarkdownPath(mdFilePath);
-  const dir = path.dirname(abs);
-  const base = path.basename(abs);
-  return path.join(dir, '.md-review', `${base}.review.json`);
+  const { store } = SideinkProtocolStore.forFile(path.dirname(abs), abs, '.sideink');
+  return store;
+}
+
+function threadV2ToReviewComment(thr: ReviewThreadV2, store: SideinkProtocolStore): ReviewComment {
+  const imgAnchor: ImageAnchor | undefined =
+    thr.anchor.kind === 'figure'
+      ? {
+          src: thr.anchor.src,
+          kind: thr.anchor.shape === 'point' ? 'point' : 'rect',
+          x: thr.anchor.x,
+          y: thr.anchor.y,
+          w: thr.anchor.w,
+          h: thr.anchor.h,
+          ...(thr.anchor.naturalWidth ? { naturalWidth: thr.anchor.naturalWidth } : {}),
+          ...(thr.anchor.naturalHeight ? { naturalHeight: thr.anchor.naturalHeight } : {}),
+          ...(thr.anchor.imageMtimeMs ? { imageMtimeMs: thr.anchor.imageMtimeMs } : {}),
+          ...(thr.anchor.annotatedSnapshotRelPath
+            ? {
+                annotatedImagePath: thr.anchor.annotatedSnapshotRelPath.startsWith(`${store.sidecarDirName}/local/`)
+                  ? thr.anchor.annotatedSnapshotRelPath.slice(`${store.sidecarDirName}/local/`.length)
+                  : `annotated/${path.basename(thr.anchor.annotatedSnapshotRelPath)}`,
+              }
+            : {}),
+        }
+      : undefined;
+
+  return {
+    id: thr.id,
+    quote: thr.anchor.kind === 'text' ? thr.anchor.quote || thr.quote : thr.quote,
+    prefix: thr.anchor.kind === 'text' ? thr.anchor.prefix || '' : '',
+    suffix: thr.anchor.kind === 'text' ? thr.anchor.suffix || '' : '',
+    headingContext: thr.sectionPath || (thr.anchor.kind === 'text' ? thr.anchor.sectionPath : ''),
+    lineHint: thr.lineHint || (thr.anchor.kind === 'text' ? thr.anchor.lineHint : 1),
+    body: thr.body,
+    author: thr.author,
+    category: sanitizeCategory(thr.category),
+    status: thr.status === 'resolved' ? 'resolved' : 'open',
+    createdAt: thr.createdAt,
+    updatedAt: thr.updatedAt,
+    replies: (thr.replies || []).map((r) => ({
+      id: r.id,
+      author: r.author,
+      body: r.body,
+      createdAt: r.createdAt,
+    })),
+    ...(imgAnchor ? { imageAnchor: imgAnchor } : {}),
+  };
+}
+
+function reviewCommentToAnchorV2(c: ReviewComment, store: SideinkProtocolStore): ThreadAnchorV2 {
+  const cleanImg = sanitizeImageAnchor(c.imageAnchor);
+  if (cleanImg) {
+    let snapRel: string | undefined;
+    if (cleanImg.annotatedImagePath) {
+      const base = path.basename(cleanImg.annotatedImagePath);
+      const absCandidate = path.join(store.annotatedDir, base);
+      snapRel = normalizeRelPath(store.workspaceRoot, absCandidate);
+    }
+    return {
+      kind: 'figure',
+      src: cleanImg.src,
+      shape: cleanImg.kind,
+      x: cleanImg.x,
+      y: cleanImg.y,
+      w: cleanImg.w,
+      h: cleanImg.h,
+      ...(cleanImg.naturalWidth ? { naturalWidth: cleanImg.naturalWidth } : {}),
+      ...(cleanImg.naturalHeight ? { naturalHeight: cleanImg.naturalHeight } : {}),
+      ...(cleanImg.imageMtimeMs ? { imageMtimeMs: cleanImg.imageMtimeMs } : {}),
+      ...(snapRel ? { annotatedSnapshotRelPath: snapRel } : {}),
+    };
+  }
+  return {
+    kind: 'text',
+    quote: c.quote,
+    prefix: c.prefix || '',
+    suffix: c.suffix || '',
+    sectionPath: c.headingContext || '',
+    lineHint: c.lineHint || 1,
+  };
+}
+
+export function getSidecarPath(mdFilePath: string): string {
+  const store = resolveUnifiedStore(mdFilePath);
+  return store.storeRoot;
 }
 
 export function getSidecarMtimeMs(mdFilePath: string): number {
-  try {
-    return fs.statSync(getSidecarPath(mdFilePath)).mtimeMs;
-  } catch {
-    return 0;
+  const abs = assertMarkdownPath(mdFilePath);
+  const store = resolveUnifiedStore(abs);
+  const { docKey } = store.getDocIdentity(abs);
+  const probes = [
+    store.threadsDir,
+    store.proposalsDir,
+    path.join(store.baselinesDir, `${docKey}.base.json`),
+  ];
+  let maxMs = 0;
+  for (const p of probes) {
+    try {
+      const st = fs.statSync(p);
+      if (st.mtimeMs > maxMs) maxMs = st.mtimeMs;
+    } catch {
+      // ignore missing probe
+    }
   }
+  return maxMs;
 }
 
 export function makeId(prefix: string): string {
@@ -439,88 +542,130 @@ export function writeMarkdownFileAtomic(mdFilePath: string, content: string): vo
 }
 
 /**
- * Loads sidecar safely:
- * - Only initializes a fresh sidecar on ENOENT.
- * - On JSON SyntaxError, backs up the corrupt file before rebuilding so data is never silently wiped.
- * - On EBUSY/EPERM/EACCES read lock errors, rethrows instead of overwriting existing comments with empty state!
+ * P0-1 Single Unified Store Adapter:
+ * Reads/writes `.sideink/` (or `_sideink/` if already present in workspace) via `@sideink/core`.
+ * Idempotently migrates legacy `.md-review/` & `.markreview/` once on first open; never writes legacy `.md-review/`.
  */
 export function loadOrInitSidecar(mdFilePath: string, currentContent?: string): ReviewSidecarData {
   const absPath = assertMarkdownPath(mdFilePath);
-  const sidecarPath = getSidecarPath(absPath);
   const content = currentContent !== undefined ? currentContent : readMarkdownFile(absPath).content;
+  const store = resolveUnifiedStore(absPath);
 
-  let raw: string | null = null;
-  try {
-    raw = readTextWithRetrySync(sidecarPath);
-  } catch (err: unknown) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code !== 'ENOENT') {
-      throw new Error(`Failed to read sidecar file (preserving existing data): ${String(err)}`);
-    }
+  // Auto-migrate legacy v1 `.md-review/` or v2 alpha `.markreview/` once idempotently when `.sideink/` has no threads/baseline yet
+  const { docKey } = store.getDocIdentity(absPath);
+  const baseExists = fs.existsSync(path.join(store.baselinesDir, `${docKey}.base.json`));
+  if (!baseExists || store.listThreads(absPath, { forceDisk: true }).length === 0) {
+    store.migrateLegacyMdReview(absPath);
   }
 
-  if (raw !== null) {
-    try {
-      const parsed = JSON.parse(raw) as Partial<ReviewSidecarData>;
-      const now = new Date().toISOString();
-      const normalizedComments = Array.isArray(parsed.comments)
-        ? parsed.comments.map((c) => {
-            const cleanAnchor = sanitizeImageAnchor(c.imageAnchor);
-            return {
-              ...c,
-              category: sanitizeCategory(c.category),
-              status: (c.status === 'resolved' ? 'resolved' : 'open') as CommentStatus,
-              replies: Array.isArray(c.replies) ? c.replies : [],
-              ...(cleanAnchor ? { imageAnchor: cleanAnchor } : {}),
-            };
-          })
-        : [];
-      return {
-        version: 1,
-        filePath: absPath,
-        baseline:
-          parsed.baseline && typeof parsed.baseline.content === 'string'
-            ? {
-                content: parsed.baseline.content.replace(/\r\n?/g, '\n'),
-                updatedAt: parsed.baseline.updatedAt || now,
-                label: parsed.baseline.label || '修订基线',
-              }
-            : { content, updatedAt: now, label: '初始基线' },
-        history: Array.isArray(parsed.history) ? parsed.history : [],
-        comments: normalizedComments,
-      };
-    } catch (parseErr) {
-      // Backup corrupt JSON before re-initializing so comments are recoverable
-      const bakPath = `${sidecarPath}.corrupt.${Date.now()}.bak`;
-      try {
-        fs.copyFileSync(sidecarPath, bakPath);
-      } catch {
-        // ignore backup failure
-      }
-      console.error(`[md-review] Corrupt sidecar backed up to ${bakPath}:`, parseErr);
-    }
-  }
+  const bl = store.loadOrInitBaseline(absPath, content, '初始基线');
+  const threads = store.listThreads(absPath, { forceDisk: true });
+  const historyRecords = store.listCheckpointsWithContent(absPath, 15);
 
-  const now = new Date().toISOString();
-  const initial: ReviewSidecarData = {
+  return {
     version: 1,
     filePath: absPath,
     baseline: {
-      content,
-      updatedAt: now,
-      label: '初始基线',
+      content: bl.baselineContent.replace(/\r\n?/g, '\n'),
+      updatedAt: bl.updatedAt,
+      label: bl.label || '修订基线',
     },
-    history: [],
-    comments: [],
+    history: historyRecords.map((h) => ({
+      id: h.id,
+      content: h.content.replace(/\r\n?/g, '\n'),
+      createdAt: h.createdAt,
+      label: h.label,
+    })),
+    comments: threads.map((t) => threadV2ToReviewComment(t, store)),
   };
-  saveSidecar(absPath, initial);
-  return initial;
 }
 
 export function saveSidecar(mdFilePath: string, data: ReviewSidecarData): number {
-  const sidecarPath = getSidecarPath(mdFilePath);
-  writeFileAtomicSync(sidecarPath, JSON.stringify(data, null, 2));
-  return getSidecarMtimeMs(mdFilePath);
+  const absPath = assertMarkdownPath(mdFilePath);
+  const store = resolveUnifiedStore(absPath);
+  store.ensureInitialized();
+
+  // Sync baseline cleanly (single constant-size base file!)
+  const curBl = store.loadOrInitBaseline(absPath, data.baseline.content, data.baseline.label);
+  if (
+    curBl.baselineContent.replace(/\r\n?/g, '\n') !== data.baseline.content.replace(/\r\n?/g, '\n') ||
+    curBl.label !== data.baseline.label
+  ) {
+    store.setBaseline(absPath, data.baseline.content, data.baseline.label || '修订基线');
+  }
+
+  // Persist any explicit new history snapshots (e.g. backup before reject-all) into gzipped checkpoints
+  for (const h of data.history || []) {
+    if (h.content !== undefined && h.label) {
+      store.recordCheckpoint(absPath, h.content, 'baseline', h.label);
+    }
+  }
+
+  // Reconcile single-thread files against `data.comments` (create new, update modified, delete removed)
+  const existing = store.listThreads(absPath, { forceDisk: true });
+  const existingMap = new Map(existing.map((t) => [t.id, t]));
+  const nextIds = new Set<string>();
+
+  for (const c of data.comments) {
+    nextIds.add(c.id);
+    const prev = existingMap.get(c.id);
+    const anchorV2 = reviewCommentToAnchorV2(c, store);
+    const repliesV2 = (c.replies || []).map((r) => ({
+      id: r.id,
+      author: r.author,
+      authorRole: inferAuthorRole(r.author),
+      body: r.body,
+      createdAt: r.createdAt,
+    }));
+
+    if (!prev) {
+      store.createThread(absPath, {
+        id: c.id,
+        anchor: anchorV2,
+        quote: c.quote,
+        sectionPath: c.headingContext,
+        lineHint: c.lineHint,
+        body: c.body,
+        author: c.author,
+        category: sanitizeCategory(c.category),
+        status: c.status,
+        createdAt: c.createdAt,
+        updatedAt: c.updatedAt,
+        replies: repliesV2,
+      });
+    } else {
+      const changed =
+        prev.body !== c.body.trim() ||
+        prev.status !== c.status ||
+        prev.category !== sanitizeCategory(c.category) ||
+        prev.author !== (c.author.trim() || 'Author') ||
+        prev.replies.length !== repliesV2.length ||
+        JSON.stringify(prev.anchor) !== JSON.stringify(anchorV2);
+      if (changed) {
+        store.updateThread(absPath, c.id, (cur) => ({
+          ...cur,
+          anchor: anchorV2,
+          quote: c.quote,
+          sectionPath: c.headingContext,
+          lineHint: c.lineHint,
+          body: c.body.trim(),
+          author: c.author.trim() || 'Author',
+          authorRole: inferAuthorRole(c.author),
+          category: sanitizeCategory(c.category),
+          status: c.status,
+          replies: repliesV2,
+        }));
+      }
+    }
+  }
+
+  for (const prev of existing) {
+    if (!nextIds.has(prev.id)) {
+      store.deleteThread(absPath, prev.id);
+    }
+  }
+
+  return getSidecarMtimeMs(absPath);
 }
 
 export function saveBaselineSnapshot(mdFilePath: string, label = '手动保存基线'): ReviewSidecarData {
@@ -945,11 +1090,21 @@ export function resolveAnnotatedImageAbsPath(mdFilePath: string, relPath: string
   if (!relPath) return null;
   const cleanRel = relPath.replace(/\\/g, '/').trim();
   if (!/^annotated\/[A-Za-z0-9_-]+\.png$/i.test(cleanRel)) return null;
-  const dir = path.dirname(path.resolve(mdFilePath));
-  const reviewDir = path.join(dir, '.md-review');
-  const abs = path.resolve(reviewDir, cleanRel);
-  if (!isPathWithinRoots(abs, [reviewDir])) return null;
-  return abs;
+  const absDoc = path.resolve(mdFilePath);
+  const store = resolveUnifiedStore(absDoc);
+  const baseName = path.basename(cleanRel);
+  // Primary: `.sideink/local/annotated/<id>.png`
+  const v2Path = path.resolve(store.annotatedDir, baseName);
+  if (isPathWithinRoots(v2Path, [store.annotatedDir]) && fs.existsSync(v2Path)) {
+    return v2Path;
+  }
+  // Fallback: legacy `.md-review/annotated/<id>.png`
+  const legacyReviewDir = path.join(path.dirname(absDoc), '.md-review');
+  const legacyPath = path.resolve(legacyReviewDir, cleanRel);
+  if (isPathWithinRoots(legacyPath, [legacyReviewDir]) && fs.existsSync(legacyPath)) {
+    return legacyPath;
+  }
+  return isPathWithinRoots(v2Path, [store.annotatedDir]) ? v2Path : null;
 }
 
 export function saveAnnotatedImageSnapshot(
@@ -964,24 +1119,9 @@ export function saveAnnotatedImageSnapshot(
   if (!isCompleteImageBuffer(buf, '.png')) return null;
   const safeId = commentId.replace(/[^A-Za-z0-9_-]/g, '');
   if (!safeId) return null;
-  const dir = path.dirname(path.resolve(mdFilePath));
-  const annotatedDir = path.join(dir, '.md-review', 'annotated');
-  fs.mkdirSync(annotatedDir, { recursive: true });
-  const target = path.join(annotatedDir, `${safeId}.png`);
-  const tmpPath = `${target}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    fs.writeFileSync(tmpPath, buf);
-    fs.renameSync(tmpPath, target);
-  } finally {
-    if (fs.existsSync(tmpPath)) {
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {
-        // ignore cleanup failure
-      }
-    }
-  }
-  return `annotated/${safeId}.png`;
+  const store = resolveUnifiedStore(mdFilePath);
+  const savedRel = store.saveAnnotatedSnapshotPng(safeId, `data:image/png;base64,${buf.toString('base64')}`);
+  return savedRel ? `annotated/${safeId}.png` : null;
 }
 
 export function deleteAnnotatedImageSnapshot(mdFilePath: string, relPath: string | undefined): void {
@@ -1282,7 +1422,7 @@ export function listWorkspaceMarkdownFiles(rootDir: string, maxFiles = 120): Mar
   const absRoot = path.resolve(rootDir);
   if (!fs.existsSync(absRoot) || !fs.statSync(absRoot).isDirectory()) return [];
   const results: MarkdownFileItem[] = [];
-  const skipDirs = new Set(['node_modules', '.git', '.md-review', 'dist', 'build', '.venv', '__pycache__', '.next']);
+  const skipDirs = new Set(['node_modules', '.git', '.sideink', '_sideink', '.markreview', '_markreview', '.md-review', 'dist', 'build', '.venv', '__pycache__', '.next']);
 
   function walk(dir: string, depth: number) {
     if (depth > 4 || results.length >= maxFiles) return;
@@ -1304,20 +1444,23 @@ export function listWorkspaceMarkdownFiles(rootDir: string, maxFiles = 120): Mar
           const stat = fs.statSync(full);
           let openComments = 0;
           let hasPendingChanges = false;
-          const scPath = getSidecarPath(full);
-          if (fs.existsSync(scPath)) {
-            try {
-              const sc = JSON.parse(fs.readFileSync(scPath, 'utf8')) as Partial<ReviewSidecarData>;
-              if (Array.isArray(sc.comments)) {
-                openComments = sc.comments.filter((c) => c.status === 'open').length;
+          try {
+            const { store, resolved } = SideinkProtocolStore.forFile(absRoot, full, '.sideink');
+            if (resolved.existed) {
+              const threads = store.listThreads(full);
+              openComments = threads.filter((c) => c.status === 'open').length;
+              const { docKey } = store.getDocIdentity(full);
+              const baseFile = path.join(store.baselinesDir, `${docKey}.base.json`);
+              if (fs.existsSync(baseFile)) {
+                const bl = JSON.parse(fs.readFileSync(baseFile, 'utf8')) as { baselineContent?: string };
+                if (typeof bl.baselineContent === 'string') {
+                  const cur = fs.readFileSync(full, 'utf8').replace(/\r\n?/g, '\n');
+                  hasPendingChanges = bl.baselineContent.replace(/\r\n?/g, '\n') !== cur;
+                }
               }
-              if (sc.baseline && typeof sc.baseline.content === 'string') {
-                const cur = fs.readFileSync(full, 'utf8').replace(/\r\n?/g, '\n');
-                hasPendingChanges = sc.baseline.content.replace(/\r\n?/g, '\n') !== cur;
-              }
-            } catch {
-              // ignore
             }
+          } catch {
+            // ignore
           }
           results.push({
             path: full,

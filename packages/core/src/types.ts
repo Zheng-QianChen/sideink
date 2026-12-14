@@ -6,7 +6,16 @@ export type ThreadStatus = 'open' | 'resolved' | 'archived';
 
 export type AuthorRole = 'human' | 'ai';
 
-export type SidecarDirName = '.markreview' | '_markreview';
+export type SidecarDirName = '.sideink' | '_sideink';
+
+export interface ResolvedReviewRoot {
+  workspaceRoot: string;
+  sidecarDirName: SidecarDirName;
+  storeRoot: string;
+  existed: boolean;
+  conflictBothDirs: boolean;
+  legacyDirsFound: string[];
+}
 
 export interface TextAnchorV2 {
   kind: 'text';
@@ -27,6 +36,7 @@ export interface FigureAnchorV2 {
   y: number;
   w: number;
   h: number;
+  page?: number;
   naturalWidth?: number;
   naturalHeight?: number;
   imageSha256?: string;
@@ -85,13 +95,17 @@ export interface EditProposalV2 {
   updatedAt: string;
 }
 
-export interface CheckpointRecord {
+export interface CheckpointMeta {
   id: string;
   sha256: string;
-  content: string;
   actor: 'human' | 'ai' | 'external' | 'baseline';
   createdAt: string;
   label: string;
+  compressedBytes: number;
+}
+
+export interface CheckpointRecord extends CheckpointMeta {
+  content: string;
 }
 
 export interface DocumentBaselineV2 {
@@ -102,7 +116,8 @@ export interface DocumentBaselineV2 {
   baselineSha256: string;
   updatedAt: string;
   label: string;
-  checkpoints: CheckpointRecord[];
+  /** Lightweight metadata index only — full historical text lives in compressed `local/checkpoints/<docKey>/<sha256>.txt.gz`! */
+  checkpoints: CheckpointMeta[];
 }
 
 export interface TexProjectFileNode {
@@ -112,8 +127,10 @@ export interface TexProjectFileNode {
   kind: 'root' | 'input' | 'include' | 'subfile';
 }
 
-export interface MarkReviewProjectMeta {
+export interface SideinkProjectMeta {
   schemaVersion: 2;
+  protocol: 2;
+  tool: 'sideink';
   rootKind: 'markdown' | 'latex' | 'mixed';
   sidecarDirName: SidecarDirName;
   texRoot?: string;
@@ -123,6 +140,9 @@ export interface MarkReviewProjectMeta {
   createdAt: string;
   updatedAt: string;
 }
+
+/** @deprecated Alias kept for transition readability */
+export type MarkReviewProjectMeta = SideinkProjectMeta;
 
 export interface ImageHashCacheEntry {
   mtimeMs: number;
@@ -144,6 +164,12 @@ export interface RevisionHunkV3 {
   newLine: number;
   contextBefore: string;
   contextAfter: string;
+}
+
+export interface MinimalEditRange {
+  start: number;
+  end: number;
+  insert: string;
 }
 
 export interface ResolvedAnchorResult {
@@ -182,6 +208,7 @@ export interface TexFigureRef {
   endOffset: number;
   ext: string;
   isVectorPdf: boolean;
+  page?: number;
 }
 
 export interface TexProjectGraph {

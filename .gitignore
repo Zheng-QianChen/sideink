@@ -2,6 +2,8 @@ node_modules/
 dist/
 packages/*/dist/
 .md-review/
+.sideink/local/
+_sideink/local/
 .markreview/local/
 _markreview/local/
 .data/

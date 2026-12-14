@@ -10,7 +10,19 @@ import type {
 } from './types.js';
 import { normalizeRelPath } from './protocol-store.js';
 
-const SKIP_DIRS = new Set(['node_modules', '.git', '.markreview', '_markreview', '.md-review', 'dist', 'build', '.venv', 'out']);
+const SKIP_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.sideink',
+  '_sideink',
+  '.markreview',
+  '_markreview',
+  '.md-review',
+  'dist',
+  'build',
+  '.venv',
+  'out',
+]);
 const FIGURE_EXTS = ['.pdf', '.png', '.jpg', '.jpeg', '.eps', '.svg', '.webp'];
 
 function isInsideWorkspace(workspaceRoot: string, candidateAbs: string): boolean {
@@ -197,7 +209,8 @@ export function buildTexProjectGraph(workspaceRoot: string, activeTexAbsPath?: s
 
   const tryResolveTexChild = (rawTarget: string, fromDir: string): string | null => {
     const cleaned = rawTarget.trim().replace(/^["']|["']$/g, '');
-    if (!cleaned) return null;
+    // Reject shell-escape pipes like \input{|"cmd"} strictly!
+    if (!cleaned || cleaned.startsWith('|')) return null;
     const candidates = [
       path.resolve(rootDir, cleaned),
       path.resolve(rootDir, `${cleaned}.tex`),
@@ -261,10 +274,16 @@ export function buildTexProjectGraph(workspaceRoot: string, activeTexAbsPath?: s
 
     const lines = content.split(/\r?\n/);
     const curDir = path.dirname(canonical);
+    let inVerbatim = false;
 
     for (let i = 0; i < lines.length; i++) {
       const code = stripLatexLineComment(lines[i]);
-      if (!code.trim()) continue;
+      if (/\\begin\{(?:verbatim|lstlisting|minted)\}/.test(code)) inVerbatim = true;
+      if (/\\end\{(?:verbatim|lstlisting|minted)\}/.test(code)) {
+        inVerbatim = false;
+        continue;
+      }
+      if (inVerbatim || !code.trim()) continue;
 
       // \input{...}, \include{...}, \subfile{...}
       const incRe = /\\(input|include|subfile)\s*\{([^}\n]+)\}/g;
@@ -362,10 +381,13 @@ export function extractTexFigures(
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i];
     const code = stripLatexLineComment(rawLine);
-    const re = /\\includegraphics(?:\[[^\]]*\])?\s*\{([^}\n]+)\}/g;
+    const re = /\\includegraphics(?:\[([^\]]*)\])?\s*\{([^}\n]+)\}/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(code)) !== null) {
-      const rawSrc = m[1].trim();
+      const opts = m[1] || '';
+      const pageM = opts.match(/\bpage\s*=\s*(\d+)/i);
+      const page = pageM ? Math.max(1, Number(pageM[1])) : undefined;
+      const rawSrc = m[2].trim();
       const resolvedAbs = resolveGraphic(rawSrc);
       const ext = path.extname(resolvedAbs || rawSrc).toLowerCase();
       results.push({
@@ -377,6 +399,7 @@ export function extractTexFigures(
         endOffset: offset + m.index + m[0].length,
         ext,
         isVectorPdf: ext === '.pdf',
+        ...(page ? { page } : {}),
       });
     }
     offset += rawLine.length + 1;

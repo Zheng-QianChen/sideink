@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MarkReview</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect x='4' y='4' width='120' height='120' rx='28' fill='%23FAF8F3' stroke='%23D6D1C6' stroke-width='4'/%3E%3Cpath d='M32 92 V40 C32 35.5 37.5 33.5 41 37.5 L63 64.5' fill='none' stroke='%231E2430' stroke-width='13.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M95 58 V92' fill='none' stroke='%231E2430' stroke-width='13.5' stroke-linecap='round'/%3E%3Cpath d='M63 64.5 L95 34.5' fill='none' stroke='%23E11D48' stroke-width='13.5' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <title>Sideink</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128' fill='none'%3E%3Crect x='6' y='6' width='116' height='116' rx='26' fill='%23FAF8F3' stroke='%23DDD6C7' stroke-width='3'/%3E%3Cline x1='82' y1='20' x2='82' y2='108' stroke='%23CBD5E1' stroke-width='3.5' stroke-linecap='round'/%3E%3Cpath d='M82 30C82 30 104 56 104 73.5C104 86.48 94.15 97 82 97C69.85 97 60 86.48 60 73.5C60 56 82 30 82 30Z' fill='%230D9488'/%3E%3Cline x1='82' y1='31' x2='82' y2='70' stroke='%23FAF8F3' stroke-width='3.6' stroke-linecap='round'/%3E%3Ccircle cx='82' cy='74' r='5.4' fill='%23FAF8F3'/%3E%3Crect x='22' y='42' width='26' height='8' rx='4' fill='%231E293B'/%3E%3Crect x='22' y='60' width='20' height='7' rx='3.5' fill='%2394A3B8'/%3E%3Ccircle cx='29' cy='86' r='7.5' fill='%23E11D48'/%3E%3C/svg%3E" />
   <!-- INJECTED_CSS -->
 </head>
 <body>
@@ -12,17 +12,22 @@
     <header class="topbar">
       <!-- Row 1: Primary Editorial Navigation -->
       <div class="topbar-row primary-bar">
-        <div class="brand-mark" title="MarkReview" aria-hidden="true">
-          <svg viewBox="0 0 128 128" width="20" height="20">
+        <div class="brand-mark" title="Sideink（边墨）" aria-hidden="true">
+          <svg viewBox="0 0 128 128" width="22" height="22" fill="none">
             <defs>
-              <linearGradient id="tbMrRed" x1="0%" y1="100%" x2="100%" y2="0%">
-                <stop offset="0%" stop-color="#D91F3A"/>
-                <stop offset="100%" stop-color="#F43F5E"/>
+              <linearGradient id="tbSiNib" x1="64" y1="24" x2="108" y2="102" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#0EA5E9"/>
+                <stop offset="50%" stop-color="#0D9488"/>
+                <stop offset="100%" stop-color="#0F5B6B"/>
               </linearGradient>
             </defs>
-            <path d="M22 100 V32 C22 26 29 23.5 33.5 28.5 L63 65" fill="none" stroke="currentColor" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
-            <path d="M104 57 V100" fill="none" stroke="currentColor" stroke-width="15" stroke-linecap="round"/>
-            <path d="M63 65 L104 26" fill="none" stroke="url(#tbMrRed)" stroke-width="15" stroke-linecap="round"/>
+            <line x1="84" y1="14" x2="84" y2="114" stroke="currentColor" stroke-opacity="0.28" stroke-width="5" stroke-linecap="round"/>
+            <path d="M84 24C84 24 110 54 110 74C110 89 98.4 102 84 102C69.6 102 58 89 58 74C58 54 84 24 84 24Z" fill="url(#tbSiNib)"/>
+            <line x1="84" y1="26" x2="84" y2="70" stroke="var(--bg-surface, #ffffff)" stroke-width="4.5" stroke-linecap="round"/>
+            <circle cx="84" cy="74.5" r="6" fill="var(--bg-surface, #ffffff)"/>
+            <rect x="14" y="38" width="32" height="10" rx="5" fill="currentColor"/>
+            <rect x="14" y="60" width="24" height="9" rx="4.5" fill="currentColor" fill-opacity="0.45"/>
+            <circle cx="24" cy="90" r="9" fill="#E11D48"/>
           </svg>
         </div>
 
@@ -34,7 +39,7 @@
         <div class="file-picker-wrap">
           <button class="btn file-btn" data-dropdown="fileMenu" title="切换工作区 Markdown 文件 / Switch Markdown file">
             <svg class="ico ico-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
-            <span class="file-name" id="fileNameLabel">MarkReview</span>
+            <span class="file-name" id="fileNameLabel">Sideink</span>
             <span class="dirty-dot" id="dirtyDot" style="display:none;" title="未保存修改"></span>
             <svg class="ico ico-xs ico-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
@@ -355,7 +360,7 @@
     <footer class="statusbar">
       <div class="status-group">
         <span class="status-dot synced" id="statusDot"></span>
-        <span id="statusLeft">就绪 · MarkReview</span>
+        <span id="statusLeft">就绪 · Sideink</span>
       </div>
       <div class="status-group status-right-wrap">
         <span id="statusRight"></span>

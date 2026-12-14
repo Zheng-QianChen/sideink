@@ -8,17 +8,17 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '../../..');
 const extJsPath = path.join(root, 'packages/vscode/dist/extension.js');
-const vsixPath = path.join(root, 'packages/vscode/dist/vscode-markreview-0.8.0.vsix');
+const vsixPath = path.join(root, 'packages/vscode/dist/sideink-0.9.0.vsix');
 
-// 1. Verify packaged VSIX size & zero-CM6 invariant
+// 1. Verify official vsce-packaged VSIX size & zero-CM6 invariant
 assert.ok(fs.existsSync(extJsPath), 'dist/extension.js missing');
-assert.ok(fs.existsSync(vsixPath), 'packaged .vsix missing');
+assert.ok(fs.existsSync(vsixPath), 'official vsce sideink-0.9.0.vsix missing');
 const vsixStat = fs.statSync(vsixPath);
 assert.ok(vsixStat.size > 10_000 && vsixStat.size <= 2 * 1024 * 1024, `VSIX must be <= 2 MiB; got ${vsixStat.size}`);
 assert.equal(fs.readFileSync(extJsPath, 'utf8').includes('@codemirror/view'), false, 'Zero CM6 allowed inside VSIX');
 
-// 2. Headless VS Code Host Mock to test real activate(), cold-start latency, .md + .tex T3 Hover/CodeLens/CommentController/WorkspaceEdit!
-const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'markreview-vscode-smoke-'));
+// 2. Headless VS Code Host Mock: test activate(), cold-start latency, theme colors, cursor-mode CodeLens, minimal-range WorkspaceEdit, .sideink/ store & MCP bridge!
+const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'sideink-vscode-smoke-'));
 try {
   fs.mkdirSync(path.join(tmpWs, 'sections'), { recursive: true });
   fs.mkdirSync(path.join(tmpWs, 'figs'), { recursive: true });
@@ -45,7 +45,7 @@ try {
     '\\mathcal{L} = \\alpha + \\beta',
     '\\end{equation}',
     'As proven in Eq.~\\eqref{eq:obj} and \\cite{smith2026}, baseline speed is fast.',
-    '\\includegraphics[width=0.8\\linewidth]{arch}',
+    '\\includegraphics[width=0.8\\linewidth,page=2]{arch}',
   ].join('\n');
   fs.writeFileSync(secTex, texInitial, 'utf8');
 
@@ -55,6 +55,8 @@ try {
   const appliedDecorations = new Map();
   let lastWorkspaceEdit = null;
   let treeProvider = null;
+  let nextQuickPick = undefined;
+  let nextInfoResponse = undefined;
 
   class Position {
     constructor(line, character) { this.line = line; this.character = character; }
@@ -85,6 +87,7 @@ try {
   class Hover { constructor(contents) { this.contents = contents; } }
   class CodeLens { constructor(range, command) { this.range = range; this.command = command; } }
   class ThemeIcon { constructor(id) { this.id = id; } }
+  class ThemeColor { constructor(id) { this.id = id; } }
   class TreeItem { constructor(label, collapsibleState) { this.label = label; this.collapsibleState = collapsibleState; } }
   class WorkspaceEdit {
     constructor() { this.edits = []; }
@@ -136,6 +139,7 @@ try {
     Hover,
     CodeLens,
     ThemeIcon,
+    ThemeColor,
     TreeItem,
     WorkspaceEdit,
     Uri: { file: (p) => ({ scheme: 'file', fsPath: path.resolve(p) }) },
@@ -154,14 +158,24 @@ try {
       createTextEditorDecorationType: () => ({ _id: ++decoId, dispose() {} }),
       createTreeView: (_id, opts) => { treeProvider = opts.treeDataProvider; return { dispose() {} }; },
       createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {}, text: '', tooltip: '', command: '' }),
-      showInformationMessage: async () => undefined,
+      showInformationMessage: async () => nextInfoResponse,
       showWarningMessage: async () => undefined,
       showInputBox: async () => 'Verify convergence bound in Eq. 1',
-      showQuickPick: async () => undefined,
+      showQuickPick: async (items) => (typeof nextQuickPick === 'function' ? nextQuickPick(items) : nextQuickPick),
       showTextDocument: async () => mockEditor,
       onDidChangeActiveTextEditor: () => ({ dispose() {} }),
+      onDidChangeTextEditorSelection: () => ({ dispose() {} }),
       withProgress: async (_o, fn) => fn(),
-      createWebviewPanel: () => ({ webview: { html: '', onDidReceiveMessage: () => ({ dispose() {} }) }, onDidDispose: () => ({ dispose() {} }), dispose() {} }),
+      createWebviewPanel: () => ({
+        webview: {
+          html: '',
+          cspSource: 'vscode-webview://test',
+          asWebviewUri: (u) => ({ toString: () => `https://file+.vscode-resource.vscode-cdn.net/${path.basename(u.fsPath)}` }),
+          onDidReceiveMessage: () => ({ dispose() {} }),
+        },
+        onDidDispose: () => ({ dispose() {} }),
+        dispose() {},
+      }),
     },
     comments: {
       createCommentController: () => ({
@@ -175,6 +189,7 @@ try {
       registerCodeLensProvider: (_sel, p) => { codeLensProviders.push(p); return { dispose() {} }; },
     },
     workspace: {
+      isTrusted: true,
       workspaceFolders: [{ uri: { scheme: 'file', fsPath: tmpWs } }],
       getWorkspaceFolder: () => ({ uri: { scheme: 'file', fsPath: tmpWs } }),
       getConfiguration: () => ({
@@ -188,9 +203,15 @@ try {
         dispose() {},
       }),
       openTextDocument: async () => secDoc,
+      // Real range splicing (proves P0-3 minimal-range WorkspaceEdit!)
       applyEdit: async (edit) => {
         lastWorkspaceEdit = edit;
-        if (edit.edits.length > 0) secDoc._setText(edit.edits[0].newText);
+        for (const e of edit.edits) {
+          const cur = secDoc.getText();
+          const startOff = secDoc.offsetAt(e.range.start);
+          const endOff = secDoc.offsetAt(e.range.end);
+          secDoc._setText(cur.slice(0, startOff) + e.newText + cur.slice(endOff));
+        }
         return true;
       },
       onDidChangeTextDocument: () => ({ dispose() {} }),
@@ -219,16 +240,21 @@ try {
   const activateMs = performance.now() - t0;
 
   assert.ok(activateMs < 250, `Cold activation exceeded budget (${activateMs.toFixed(1)} ms)`);
-  assert.ok(commands.has('markreview.addComment') && commands.has('markreview.annotateFigure') && commands.has('markreview.jumpToPdf'));
+  assert.ok(commands.has('sideink.addComment') && commands.has('sideink.annotateFigure') && commands.has('sideink.jumpToPdf') && commands.has('sideink.configureMcpBridge'));
 
   // Simulate an AI edit on the .tex file and refresh!
   secDoc._setText(texInitial.replace('baseline speed is fast.', 'accelerated speed is 10x faster.'));
-  await commands.get('markreview.refreshStream')();
+  await commands.get('sideink.refreshStream')();
 
-  // Verify CodeLens provides Accept/Reject + PDF Box-Annotate Figure!
-  const lenses = codeLensProviders[0].provideCodeLenses(secDoc);
-  assert.ok(lenses.some((l) => l.command.command === 'markreview.acceptHunk'), 'Expected Accept CodeLens on .tex hunk');
-  assert.ok(lenses.some((l) => l.command.command === 'markreview.annotateFigure' && l.command.title.includes('(PDF)')), 'Expected PDF figure Box-Annotate CodeLens');
+  // P0-6: Verify default `cursor` CodeLens shows hunk actions on active line (line 5) & hides when cursor moves away!
+  const lensesOnLine5 = codeLensProviders[0].provideCodeLenses(secDoc);
+  assert.ok(lensesOnLine5.some((l) => l.command.command === 'sideink.acceptHunk'), 'Expected Accept CodeLens on active line 5');
+  assert.ok(lensesOnLine5.some((l) => l.command.command === 'sideink.annotateFigure' && l.command.title.includes('(PDF p.2)')), 'Expected PDF page=2 figure Box-Annotate CodeLens');
+
+  mockEditor.selection = new Selection(new Position(1, 0), new Position(1, 0));
+  const lensesOnLine1 = codeLensProviders[0].provideCodeLenses(secDoc);
+  assert.equal(lensesOnLine1.some((l) => l.command.command === 'sideink.acceptHunk'), false, 'Cursor-mode CodeLens must stay clean off non-active hunk lines');
+  mockEditor.selection = new Selection(new Position(5, 0), new Position(5, 10));
 
   // Verify HoverProvider surfaces BibTeX citation, cross-file \eqref label, and clickable Accept/Reject links!
   const line5 = secDoc.lineAt(5).text;
@@ -237,26 +263,35 @@ try {
   const eqHover = hoverProviders[0].provideHover(secDoc, new Position(5, line5.indexOf('eq:obj') + 2));
   assert.ok(eqHover && eqHover.contents.value.includes('\\mathcal{L}'), 'Expected cross-file \\eqref{eq:obj} label hover');
   const hunkHover = hoverProviders[0].provideHover(secDoc, new Position(5, line5.indexOf('accelerated') + 2));
-  assert.ok(hunkHover && hunkHover.contents.value.includes('command:markreview.rejectHunk'), 'Expected clickable reject command in hunk hover');
+  assert.ok(hunkHover && hunkHover.contents.value.includes('command:sideink.rejectHunk'), 'Expected clickable reject command in hunk hover');
 
   // Verify Review Stream TreeView lists LaTeX multi-file project graph!
   const rootSections = treeProvider.getChildren();
   assert.ok(rootSections.some((s) => s.id === 'texFiles' && s.count === 2), 'Expected 2 LaTeX project files in Review Stream');
 
-  // Verify Add Comment writes single-thread file to .markreview/threads/
-  await commands.get('markreview.addComment')();
-  const threadFiles = fs.readdirSync(path.join(tmpWs, '.markreview', 'threads')).filter((f) => f.endsWith('.json'));
-  assert.equal(threadFiles.length, 1, 'Expected 1 single-thread JSON file in .markreview/threads/');
+  // Verify Add Comment writes single-thread file to .sideink/threads/
+  await commands.get('sideink.addComment')();
+  const threadFiles = fs.readdirSync(path.join(tmpWs, '.sideink', 'threads')).filter((f) => f.endsWith('.json'));
+  assert.equal(threadFiles.length, 1, 'Expected 1 single-thread JSON file in .sideink/threads/');
 
-  // Verify Reject Hunk uses native WorkspaceEdit cleanly across sequential word hunks!
-  await commands.get('markreview.rejectHunk')(secTex);
-  assert.ok(lastWorkspaceEdit, 'Reject must apply via native WorkspaceEdit');
+  // P0-3: Verify Reject Hunk uses MINIMAL-RANGE WorkspaceEdit (ONLY line 5 touched, NOT full document!)
+  await commands.get('sideink.rejectHunk')(secTex);
+  assert.ok(lastWorkspaceEdit && lastWorkspaceEdit.edits.length === 1, 'Reject must apply via single minimal WorkspaceEdit');
+  assert.equal(lastWorkspaceEdit.edits[0].range.start.line, 5, 'Minimal edit must start on line 5, not line 0');
+  assert.equal(lastWorkspaceEdit.edits[0].range.end.line, 5, 'Minimal edit must end on line 5, not EOF');
   assert.ok(secDoc.getText().includes('baseline speed'), 'First reject must restore "baseline"');
-  await commands.get('markreview.rejectHunk')(secTex);
+  await commands.get('sideink.rejectHunk')(secTex);
   assert.ok(secDoc.getText().includes('baseline speed is fast.'), 'Second reject must restore full original sentence');
 
+  // P0-6: Verify Multi-Host MCP Bridge writes Cursor (.cursor/mcp.json) cleanly
+  nextQuickPick = (items) => items.find((i) => i.relPath === '.cursor/mcp.json');
+  nextInfoResponse = 'Write Workspace Config';
+  await commands.get('sideink.configureMcpBridge')();
+  const cursorMcp = JSON.parse(fs.readFileSync(path.join(tmpWs, '.cursor', 'mcp.json'), 'utf8'));
+  assert.deepEqual(cursorMcp.mcpServers.sideink, { command: 'npx', args: ['-y', 'sideink'] });
+
   extMod.deactivate();
-  console.log(`[PASS] vscode-markreview V3.5 + .tex T3 smoke test (VSIX ${(vsixStat.size / 1024).toFixed(1)} KiB, cold activate ${activateMs.toFixed(1)} ms)`);
+  console.log(`[PASS] Sideink VS Code v0.9.0 P0 smoke test (official vsce VSIX ${(vsixStat.size / 1024).toFixed(1)} KiB, cold activate ${activateMs.toFixed(1)} ms)`);
 } finally {
   fs.rmSync(tmpWs, { recursive: true, force: true });
 }

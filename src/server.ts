@@ -48,59 +48,31 @@ import { detectPythonDocxEnv, exportPaperToDocx, exportPaperToLatex } from './ex
 import { LocalBrowserBridge, type BridgeToolResult } from './browser-bridge.js';
 import { createDemoWorkspace } from './demo-workspace.js';
 import {
-  MarkReviewProtocolStore,
+  SideinkProtocolStore,
   computeRevisionsV3,
   detectDocumentFormat,
   extractSectionHeadingAtLine,
   sha256Text,
-  type SidecarDirName,
 } from '../packages/core/src/index.js';
 
-function detectProtocolV2Store(
-  absFilePath: string,
-  workspaceRoot?: string,
-  createForTex = false,
-): MarkReviewProtocolStore | null {
-  const rootsToCheck: string[] = [];
-  if (workspaceRoot && fs.existsSync(workspaceRoot)) {
-    rootsToCheck.push(path.resolve(workspaceRoot));
-  }
-  let cur = path.dirname(path.resolve(absFilePath));
-  for (let depth = 0; depth < 6; depth++) {
-    if (!rootsToCheck.includes(cur)) rootsToCheck.push(cur);
-    if (fs.existsSync(path.join(cur, '.git'))) break;
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
-  for (const r of rootsToCheck) {
-    for (const dirName of ['.markreview', '_markreview'] as SidecarDirName[]) {
-      if (fs.existsSync(path.join(r, dirName, 'project.json')) || fs.existsSync(path.join(r, dirName, 'threads'))) {
-        return new MarkReviewProtocolStore(r, dirName);
-      }
-    }
-  }
-  if (createForTex && detectDocumentFormat(absFilePath) === 'latex') {
-    const baseRoot = workspaceRoot && fs.existsSync(workspaceRoot) ? path.resolve(workspaceRoot) : path.dirname(absFilePath);
-    const store = new MarkReviewProtocolStore(baseRoot, '.markreview');
-    store.ensureInitialized('latex');
-    return store;
-  }
-  return null;
+function getUnifiedStoreForFile(absFilePath: string, workspaceRoot?: string): SideinkProtocolStore {
+  const baseRoot = workspaceRoot && fs.existsSync(workspaceRoot) ? path.resolve(workspaceRoot) : path.dirname(path.resolve(absFilePath));
+  const { store } = SideinkProtocolStore.forFile(baseRoot, absFilePath, '.sideink');
+  return store;
 }
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const SERVER_VERSION = '0.8.0';
+const SERVER_VERSION = '0.9.0';
 
 function printCliHelp(): void {
-  console.log(`MarkReview v${SERVER_VERSION} — Word-style plain-text reviewer & Track Changes for Human <-> AI co-editing
+  console.log(`Sideink v${SERVER_VERSION} — Word-style Track Changes, margin comments & AI review for Markdown and LaTeX
 
 Usage:
-  markreview --demo                 Launch a zero-config interactive demo paper in your browser
-  markreview <file.md>              Open a Markdown manuscript in the local standalone reviewer
-  markreview --serve [file.md]      Start local standalone reviewer server (use --no-open to skip browser)
-  markreview --stdio                Start MCP server over stdio (default when stdin is piped by an MCP host)
+  sideink --demo                 Launch a zero-config interactive demo paper in your browser
+  sideink <file.md>              Open a Markdown manuscript in the local standalone reviewer
+  sideink --serve [file.md]      Start local standalone reviewer server (use --no-open to skip browser)
+  sideink --stdio                Start MCP server over stdio (default when stdin is piped by an MCP host)
 
 Options:
   --demo                            Generate a sample academic paper with Track Changes, comments & figure box
@@ -113,8 +85,8 @@ Options:
   -h, --help                        Show this help message
 
 MCP Host Examples:
-  Claude Code:  claude mcp add markreview -- npx -y markreview
-  Codex / IDE:  command = "npx", args = ["-y", "markreview"]
+  Claude Code:  claude mcp add sideink -- npx -y sideink
+  Codex / IDE:  command = "npx", args = ["-y", "sideink"]
 `);
 }
 
@@ -159,7 +131,7 @@ for (let i = 2; i < process.argv.length; i++) {
       cliServeFile = process.argv[++i];
     }
   } else if (!arg.startsWith('-') && !cliServeFile) {
-    // Positional file path: `npx markreview ./paper.md` launches standalone reviewer immediately!
+    // Positional file path: `npx sideink ./paper.md` launches standalone reviewer immediately!
     cliServeMode = true;
     cliServeFile = arg;
   }
@@ -174,7 +146,7 @@ function readAppHtml(): string {
     ? envPath
     : path.resolve(__dirname, 'app.html');
   if (!fs.existsSync(candidate)) {
-    return `<!doctype html><html><body><p>MarkReview UI bundle missing at ${candidate}. Run npm run build.</p></body></html>`;
+    return `<!doctype html><html><body><p>Sideink UI bundle missing at ${candidate}. Run npm run build.</p></body></html>`;
   }
   return fs.readFileSync(candidate, 'utf8');
 }
@@ -641,7 +613,7 @@ process.on('SIGTERM', () => {
 // ==================== MCP Server Setup (Multi-Host: Antigravity / Cursor / ZCode / DSH / Codex) ====================
 
 const server = new McpServer({
-  name: 'markreview',
+  name: 'sideink',
   version: SERVER_VERSION,
 });
 
@@ -660,8 +632,8 @@ async function buildFirstRunOnboardingHint(): Promise<{
     : `Word (.docx) export dependency missing — suggest installing via \`${pyEnv.installHint}\` if the user needs Word export.`;
   const hintText = [
     '',
-    '[MarkReview First-Run Onboarding]',
-    'This is the user\'s first time using MarkReview. Proactively ask 4 concise setup questions once (prefer multiple-choice if supported), then save via `configure_md_review(..., markOnboarded: true)`:',
+    '[Sideink First-Run Onboarding]',
+    'This is the user\'s first time using Sideink. Proactively ask 4 concise setup questions once (prefer multiple-choice if supported), then save via `configure_md_review(..., markOnboarded: true)`:',
     '1. UI language: Chinese (`zh-CN`), English (`en`), or Auto (`auto`).',
     '2. Reading & Track Changes style: Word Classic Red (`word-red`) vs Red-Delete/Blue-Insert (`red-blue`), Serif vs Sans-Serif, Light/Dark/Auto theme.',
     '3. Export annotation defaults: Word (`.docx`) include native comments & optional Track Changes? LaTeX (`.tex`) inline `% [MD-REVIEW]` comments (`percent`) vs visible PDF `\\todo{}` notes (`todonotes`)?',
@@ -686,7 +658,7 @@ const STRICT_UI_META = {
 
 registerAppResource(
   server,
-  'MarkReview App',
+  'Sideink App',
   APP_URI,
   {
     description:
@@ -711,11 +683,11 @@ registerAppTool(
   server,
   'open_md_review',
   {
-    title: 'MarkReview',
+    title: 'Sideink',
     description:
-      'Open or refresh a Markdown paper in MarkReview (renders in the host UI pane on Antigravity/Cursor/ZCode/DSH-Apps, or opens a local browser reviewer on Codex/CLI hosts). All arguments are optional.',
+      'Open or refresh a Markdown paper in Sideink (renders in the host UI pane on Antigravity/Cursor/ZCode/DSH-Apps, or opens a local browser reviewer on Codex/CLI hosts). All arguments are optional.',
     inputSchema: {
-      filePath: z.string().optional().describe('Absolute path to the .md file to open in MarkReview'),
+      filePath: z.string().optional().describe('Absolute path to the .md file to open in Sideink'),
       workspaceRoot: z.string().optional().describe('Workspace root directory for listing sibling .md files'),
       viewMode: z.enum(['all', 'final', 'original']).optional().describe('Initial Track Changes view mode'),
     },
@@ -723,8 +695,8 @@ registerAppTool(
       ui: { resourceUri: APP_URI },
       'com.google.antigravity/ui': {
         entrypoints: [
-          { type: 'aux_pane', title: 'MarkReview' },
-          { type: 'global', title: 'MarkReview' },
+          { type: 'aux_pane', title: 'Sideink' },
+          { type: 'global', title: 'Sideink' },
         ],
       },
     },
@@ -764,10 +736,10 @@ registerAppTool(
       );
 
       const actionDesc = bridgeRes.reusedExistingTab
-        ? 'Refreshed open MarkReview browser tab'
+        ? 'Refreshed open Sideink browser tab'
         : bridgeRes.openedBrowser
-          ? 'Opened MarkReview in local browser'
-          : 'Started local MarkReview browser server';
+          ? 'Opened Sideink in local browser'
+          : 'Started local Sideink browser server';
 
       const fileDesc = fileName
         ? `"${fileName}" (${openComments} open comments, ${pendingChanges} pending Track Changes hunks)`
@@ -805,7 +777,7 @@ registerAppTool(
         content: [
           {
             type: 'text',
-            text: `Opened MarkReview (workspace: ${resolved.workspaceRoot}). No Markdown file specified yet.${onboarding.hintText}`,
+            text: `Opened Sideink (workspace: ${resolved.workspaceRoot}). No Markdown file specified yet.${onboarding.hintText}`,
           },
         ],
         structuredContent: {
@@ -824,7 +796,7 @@ registerAppTool(
       content: [
         {
           type: 'text',
-          text: `Opened "${fileName}" in MarkReview (${openComments} open comments, ${pendingChanges} pending Track Changes hunks).${onboarding.hintText}`,
+          text: `Opened "${fileName}" in Sideink (${openComments} open comments, ${pendingChanges} pending Track Changes hunks).${onboarding.hintText}`,
         },
       ],
       structuredContent: {
@@ -860,72 +832,26 @@ server.registerTool(
   },
   async ({ filePath, status = 'open', limit = 50 }) => {
     const { absPath, content } = readMarkdownFile(filePath);
-    const v2Store = detectProtocolV2Store(absPath, undefined, true);
-    if (v2Store) {
-      const format = detectDocumentFormat(absPath);
-      const bl = v2Store.loadOrInitBaseline(absPath, content);
-      const revisions = computeRevisionsV3(bl.baselineContent, content, { format, softWrap: format === 'latex' });
-      const allThreads = v2Store.listThreads(absPath);
-      const filteredAll = allThreads.filter((c) => status === 'all' || c.status === status);
-      const capped = filteredAll.slice(0, Math.max(1, Math.min(limit, 100)));
-      const pendingProposals = v2Store.listProposals(absPath, 'pending');
-      const lines: string[] = [
-        `File: ${absPath}`,
-        `Protocol: .markreview/ v2 (${v2Store.storeRoot})`,
-        `Pending Track Changes: ${revisions.length} hunk(s) since baseline "${bl.label}" (${bl.updatedAt})`,
-        `Pending Edit Proposals: ${pendingProposals.length}`,
-        `Comments (${status}): showing ${capped.length} of ${filteredAll.length} (${allThreads.length} total)`,
-        '',
-      ];
-      for (const c of capped) {
-        lines.push(`- [${c.id}] (${c.category} | ${c.status}) @ ${c.sectionPath || 'body'} (line ${c.lineHint || '?'})`);
-        if (c.anchor.kind === 'figure') {
-          const a = c.anchor;
-          const pct =
-            a.shape === 'point'
-              ? `point(${(a.x * 100).toFixed(1)}%, ${(a.y * 100).toFixed(1)}%)`
-              : `rect(x=${(a.x * 100).toFixed(1)}%, y=${(a.y * 100).toFixed(1)}%, w=${(a.w * 100).toFixed(1)}%, h=${(a.h * 100).toFixed(1)}%)`;
-          lines.push(`  Figure anchor: "${a.src}" | ${pct}${a.stale ? ' [STALE: figure updated on disk]' : ''}`);
-          if (a.annotatedSnapshotRelPath) {
-            const snapAbs = path.resolve(v2Store.workspaceRoot, a.annotatedSnapshotRelPath);
-            if (fs.existsSync(snapAbs)) lines.push(`  Annotated snapshot: ${snapAbs}`);
-          }
-        } else {
-          lines.push(`  Quote: "${c.quote.slice(0, 200)}"`);
-        }
-        lines.push(`  ${c.author}: ${c.body.slice(0, 600)}`);
-        for (const r of c.replies) {
-          lines.push(`    -> ${r.author}: ${r.body.slice(0, 400)}`);
-        }
-      }
-      return {
-        content: [{ type: 'text', text: lines.join('\n') }],
-        structuredContent: {
-          filePath: absPath,
-          protocolVersion: 2,
-          pendingChangesCount: revisions.length,
-          pendingProposalsCount: pendingProposals.length,
-          totalMatched: filteredAll.length,
-          returnedCount: capped.length,
-        },
-      };
-    }
-
+    const store = getUnifiedStoreForFile(absPath);
+    const format = detectDocumentFormat(absPath);
+    // Ensure legacy migration runs idempotently if needed, then read unified Protocol v2 store
     const sidecar = loadOrInitSidecar(absPath, content);
-    const revisions = computeRevisions(sidecar.baseline.content, content);
+    const revisions = computeRevisionsV3(sidecar.baseline.content, content, { format, softWrap: format === 'latex' });
+    const pendingProposals = store.listProposals(absPath, 'pending');
     const filteredAll = sidecar.comments.filter((c) => status === 'all' || c.status === status);
     const capped = filteredAll.slice(0, Math.max(1, Math.min(limit, 100)));
 
     const lines: string[] = [
       `File: ${absPath}`,
-      `Sidecar: ${getSidecarPath(absPath)}`,
+      `Sidecar: ${store.storeRoot} (Protocol v2)`,
       `Pending Track Changes: ${revisions.length} hunk(s) since baseline "${sidecar.baseline.label}" (${sidecar.baseline.updatedAt})`,
+      `Pending Edit Proposals: ${pendingProposals.length}`,
       `Comments (${status}): showing ${capped.length} of ${filteredAll.length} (${sidecar.comments.length} total)`,
       '',
     ];
 
     for (const c of capped) {
-      lines.push(`- [${c.id}] (${c.category} | ${c.status}) @ ${c.headingContext || '正文'} (约第 ${c.lineHint || '?'} 行)`);
+      lines.push(`- [${c.id}] (${c.category} | ${c.status}) @ ${c.headingContext || 'body'} (line ${c.lineHint || '?'})`);
       if (c.imageAnchor) {
         const a = c.imageAnchor;
         const resolvedImg = resolveLocalImageFilePath(absPath, a.src);
@@ -941,17 +867,17 @@ server.registerTool(
               ? ` | px(${Math.round(a.x * a.naturalWidth)}, ${Math.round(a.y * a.naturalHeight)}) of ${a.naturalWidth}x${a.naturalHeight}`
               : ` | px[${Math.round(a.x * a.naturalWidth)}, ${Math.round(a.y * a.naturalHeight)}, ${Math.round((a.x + a.w) * a.naturalWidth)}, ${Math.round((a.y + a.h) * a.naturalHeight)}] of ${a.naturalWidth}x${a.naturalHeight}`
             : '';
-        lines.push(`  图片锚点: "${a.src}"${resolvedImg.foundPath ? ` (${resolvedImg.foundPath})` : ''} — ${regionZh} (${regionEn}) | ${pct}${pxStr}`);
+        lines.push(`  Figure anchor: "${a.src}"${resolvedImg.foundPath ? ` (${resolvedImg.foundPath})` : ''} — ${regionZh} (${regionEn}) | ${pct}${pxStr}`);
         const snapAbs = resolveAnnotatedImageAbsPath(absPath, a.annotatedImagePath);
         if (snapAbs && fs.existsSync(snapAbs)) {
-          lines.push(`  标注红框快照 (请用 read_file 查看精确框选位置): ${snapAbs}`);
+          lines.push(`  Annotated snapshot (use read_file to inspect boxed region): ${snapAbs}`);
         }
       } else {
-        lines.push(`  锚点原文: "${c.quote.slice(0, 200)}"`);
+        lines.push(`  Quote: "${c.quote.slice(0, 200)}"`);
       }
       lines.push(`  ${c.author}: ${c.body.slice(0, 600)}`);
       for (const r of c.replies.slice(-5)) {
-        lines.push(`    ↳ ${r.author}: ${r.body.slice(0, 400)}`);
+        lines.push(`    -> ${r.author}: ${r.body.slice(0, 400)}`);
       }
     }
 
@@ -960,7 +886,9 @@ server.registerTool(
       content: [{ type: 'text', text: lines.join('\n') + onboarding.hintText }],
       structuredContent: {
         filePath: absPath,
+        protocolVersion: 2,
         pendingChangesCount: revisions.length,
+        pendingProposalsCount: pendingProposals.length,
         totalMatched: filteredAll.length,
         returnedCount: capped.length,
         needsOnboarding: onboarding.needsOnboarding,
@@ -974,27 +902,29 @@ server.registerTool(
   {
     title: 'Save Track Changes Baseline',
     description:
-      'Save the current state of a Markdown file as its Track Changes baseline before making AI revisions so red deletions and underline insertions render cleanly in MD Review.',
+      'Save the current state of a Markdown or LaTeX file as its Track Changes baseline before making AI revisions. Refuses to overwrite existing unreviewed Track Changes unless force=true is explicitly passed.',
     inputSchema: {
-      filePath: z.string().describe('Absolute path to the Markdown file'),
+      filePath: z.string().describe('Absolute path to the .md or .tex file'),
       label: z.string().optional().describe('Human-readable label for this baseline snapshot'),
+      force: z.boolean().optional().describe('Set true only if user explicitly asked to reset baseline over existing pending changes'),
     },
   },
-  async ({ filePath, label }) => {
+  async ({ filePath, label, force = false }) => {
     const { absPath, content } = readMarkdownFile(filePath);
-    const v2Store = detectProtocolV2Store(absPath, undefined, true);
-    if (v2Store) {
-      const bl = v2Store.setBaseline(absPath, content, label || 'Baseline before AI revision');
+    const currentSidecar = loadOrInitSidecar(absPath, content);
+    const pending = computeRevisions(currentSidecar.baseline.content, content).length;
+    if (pending > 0 && !force) {
       return {
+        isError: true,
         content: [
           {
             type: 'text',
-            text: `Saved Protocol v2 Track Changes baseline for "${path.basename(absPath)}" (${bl.label} at ${bl.updatedAt}).`,
+            text: `Refused to overwrite baseline for "${path.basename(absPath)}": ${pending} unreviewed Track Changes hunk(s) already exist. Edit without resetting baseline, or ask the user before passing force=true.`,
           },
         ],
       };
     }
-    const sidecar = saveBaselineSnapshot(filePath, label || 'AI 修改前基线');
+    const sidecar = saveBaselineSnapshot(absPath, label || 'Baseline before AI revision');
     return {
       content: [
         {
@@ -1114,104 +1044,58 @@ server.registerTool(
   },
   async ({ filePath, quote, body, category = 'revision', author, prefix, suffix, headingContext, lineHint, imageAnchor }) => {
     const { absPath, content } = readMarkdownFile(filePath);
-    const v2Store = detectProtocolV2Store(absPath, undefined, true);
-    if (v2Store) {
-      const cleanAnchor = sanitizeImageAnchor(imageAnchor);
-      const searchNeedle = (quote || '').trim() || (cleanAnchor ? cleanAnchor.src : '');
-      const autoCtx = locateQuoteContextInMarkdown(content, searchNeedle, lineHint);
-      const resolvedAuthor = (author || '').trim() || resolveDefaultAiAuthor();
-      const format = detectDocumentFormat(absPath);
-      const finalLine = typeof lineHint === 'number' && lineHint > 0 ? lineHint : autoCtx.lineHint;
-      const finalSection =
-        typeof headingContext === 'string' && headingContext
-          ? headingContext
-          : autoCtx.headingContext || extractSectionHeadingAtLine(content, finalLine, format);
-      const thr = v2Store.createThread(absPath, {
-        anchor: cleanAnchor
-          ? {
-              kind: 'figure',
-              src: cleanAnchor.src,
-              shape: cleanAnchor.kind,
-              x: cleanAnchor.x,
-              y: cleanAnchor.y,
-              w: cleanAnchor.w,
-              h: cleanAnchor.h,
-            }
-          : {
-              kind: 'text',
-              quote: (quote || '').trim(),
-              prefix: typeof prefix === 'string' && prefix ? prefix : autoCtx.prefix,
-              suffix: typeof suffix === 'string' && suffix ? suffix : autoCtx.suffix,
-              sectionPath: finalSection,
-              lineHint: finalLine,
-            },
-        quote: (quote || '').trim() || (cleanAnchor ? `[Fig] ${path.basename(cleanAnchor.src)}` : ''),
-        sectionPath: finalSection,
-        lineHint: finalLine,
-        body: body.trim(),
-        author: resolvedAuthor,
-        category: sanitizeCategory(category),
-      });
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `Added Protocol v2 review thread [${thr.id}] as "${resolvedAuthor}" at ${thr.sectionPath || 'body'} (line ${thr.lineHint}).`,
-          },
-        ],
-        structuredContent: {
-          filePath: absPath,
-          protocolVersion: 2,
-          commentId: thr.id,
-          author: resolvedAuthor,
-          lineHint: thr.lineHint,
-          headingContext: thr.sectionPath,
-          totalCommentsCount: v2Store.listThreads(absPath).length,
-        },
-      };
-    }
-
-    const sidecar = loadOrInitSidecar(absPath, content);
+    const store = getUnifiedStoreForFile(absPath);
     const cleanAnchor = sanitizeImageAnchor(imageAnchor);
     const searchNeedle = (quote || '').trim() || (cleanAnchor ? cleanAnchor.src : '');
     const autoCtx = locateQuoteContextInMarkdown(content, searchNeedle, lineHint);
     const resolvedAuthor = (author || '').trim() || resolveDefaultAiAuthor();
-    const now = new Date().toISOString();
-    const fallbackQuote = cleanAnchor
-      ? `[图] ${path.basename(cleanAnchor.src)} · ${describeImageRegion(cleanAnchor, 'zh-CN')}`
-      : '';
-    const comment = {
-      id: makeId('cmt'),
-      quote: (quote || '').trim() || fallbackQuote,
-      prefix: typeof prefix === 'string' && prefix ? prefix : autoCtx.prefix,
-      suffix: typeof suffix === 'string' && suffix ? suffix : autoCtx.suffix,
-      headingContext: typeof headingContext === 'string' && headingContext ? headingContext : autoCtx.headingContext,
-      lineHint: typeof lineHint === 'number' && lineHint > 0 ? lineHint : autoCtx.lineHint,
+    const format = detectDocumentFormat(absPath);
+    const finalLine = typeof lineHint === 'number' && lineHint > 0 ? lineHint : autoCtx.lineHint;
+    const finalSection =
+      typeof headingContext === 'string' && headingContext
+        ? headingContext
+        : autoCtx.headingContext || extractSectionHeadingAtLine(content, finalLine, format);
+    const thr = store.createThread(absPath, {
+      anchor: cleanAnchor
+        ? {
+            kind: 'figure',
+            src: cleanAnchor.src,
+            shape: cleanAnchor.kind,
+            x: cleanAnchor.x,
+            y: cleanAnchor.y,
+            w: cleanAnchor.w,
+            h: cleanAnchor.h,
+          }
+        : {
+            kind: 'text',
+            quote: (quote || '').trim(),
+            prefix: typeof prefix === 'string' && prefix ? prefix : autoCtx.prefix,
+            suffix: typeof suffix === 'string' && suffix ? suffix : autoCtx.suffix,
+            sectionPath: finalSection,
+            lineHint: finalLine,
+          },
+      quote: (quote || '').trim() || (cleanAnchor ? `[Fig] ${path.basename(cleanAnchor.src)}` : ''),
+      sectionPath: finalSection,
+      lineHint: finalLine,
       body: body.trim(),
       author: resolvedAuthor,
       category: sanitizeCategory(category),
-      status: 'open' as const,
-      createdAt: now,
-      updatedAt: now,
-      replies: [],
-      ...(cleanAnchor ? { imageAnchor: cleanAnchor } : {}),
-    };
-    sidecar.comments.push(comment);
-    saveSidecar(absPath, sidecar);
+    });
     return {
       content: [
         {
           type: 'text',
-          text: `Added review comment [${comment.id}] as "${resolvedAuthor}" at ${comment.headingContext || 'body'} (line ${comment.lineHint})${cleanAnchor ? ` [figure: ${cleanAnchor.src}]` : ''}.`,
+          text: `Added review thread [${thr.id}] as "${resolvedAuthor}" at ${thr.sectionPath || 'body'} (line ${thr.lineHint})${cleanAnchor ? ` [figure: ${cleanAnchor.src}]` : ''}.`,
         },
       ],
       structuredContent: {
         filePath: absPath,
-        commentId: comment.id,
+        protocolVersion: 2,
+        commentId: thr.id,
         author: resolvedAuthor,
-        lineHint: comment.lineHint,
-        headingContext: comment.headingContext,
-        totalCommentsCount: sidecar.comments.length,
+        lineHint: thr.lineHint,
+        headingContext: thr.sectionPath,
+        totalCommentsCount: store.listThreads(absPath).length,
         ...(cleanAnchor ? { imageAnchor: cleanAnchor } : {}),
       },
     };
@@ -1223,9 +1107,9 @@ server.registerTool(
   {
     title: 'Reply to Review Comment',
     description:
-      'Add an AI reply to an existing review comment thread in the sidecar file, optionally marking the comment resolved.',
+      'Add an AI reply to an existing review comment thread in the unified .sideink/ store, optionally marking the comment resolved.',
     inputSchema: {
-      filePath: z.string().describe('Absolute path to the Markdown file'),
+      filePath: z.string().describe('Absolute path to the .md or .tex file'),
       commentId: z.string().describe('ID of the comment to reply to'),
       body: z.string().describe('Reply text explaining the revision or answering the question'),
       author: z
@@ -1236,42 +1120,17 @@ server.registerTool(
     },
   },
   async ({ filePath, commentId, body, author, resolve = false }) => {
-    const { absPath, content } = readMarkdownFile(filePath);
-    const v2Store = detectProtocolV2Store(absPath, undefined, true);
-    if (v2Store) {
-      const existing = v2Store.getThread(absPath, commentId);
-      if (!existing) {
-        return {
-          isError: true,
-          content: [{ type: 'text', text: `Thread ID not found in .markreview/: ${commentId}` }],
-        };
-      }
-      const resolvedAuthor = (author || '').trim() || resolveDefaultAiAuthor();
-      v2Store.replyToThread(absPath, commentId, { author: resolvedAuthor, body: body.trim(), resolve });
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `Replied to Protocol v2 thread ${commentId} as "${resolvedAuthor}"${resolve ? ' and marked resolved' : ''}.`,
-          },
-        ],
-      };
-    }
-
-    const sidecar = loadOrInitSidecar(absPath, content);
-    const target = sidecar.comments.find((c) => c.id === commentId);
-    if (!target) {
+    const { absPath } = readMarkdownFile(filePath);
+    const store = getUnifiedStoreForFile(absPath);
+    const existing = store.getThread(absPath, commentId);
+    if (!existing) {
       return {
         isError: true,
-        content: [{ type: 'text', text: `Comment ID not found: ${commentId}` }],
+        content: [{ type: 'text', text: `Thread ID not found: ${commentId}` }],
       };
     }
     const resolvedAuthor = (author || '').trim() || resolveDefaultAiAuthor();
-    const now = new Date().toISOString();
-    target.replies.push({ id: makeId('rep'), author: resolvedAuthor, body: body.trim(), createdAt: now });
-    if (resolve) target.status = 'resolved';
-    target.updatedAt = now;
-    saveSidecar(absPath, sidecar);
+    store.replyToThread(absPath, commentId, { author: resolvedAuthor, body: body.trim(), resolve });
     return {
       content: [
         {
@@ -1288,21 +1147,43 @@ server.registerTool(
   {
     title: 'Propose Non-Destructive Edit (Option C)',
     description:
-      'Optional non-destructive edit proposal for Markdown or LaTeX manuscripts: stores a structured proposed change in .markreview/proposals/ without modifying the source file until the author accepts it in VS Code, Obsidian, or MarkReview.',
+      'Optional non-destructive edit proposal for Markdown or LaTeX manuscripts: stores a structured proposed change in .sideink/proposals/ without modifying the source file until the author accepts it in VS Code, Obsidian, or Sideink.',
     inputSchema: {
       filePath: z.string().describe('Absolute path to the .md or .tex manuscript file'),
-      oldText: z.string().describe('Exact original text excerpt to replace (can be empty for pure insertion)'),
+      oldText: z.string().describe('Exact original text excerpt to replace (must match uniquely unless lineHint disambiguates)'),
       newText: z.string().describe('Proposed replacement text'),
       rationale: z.string().describe('Concise explanation of why this edit improves the manuscript'),
       lineHint: z.number().optional().describe('Optional 1-based line number'),
       author: z.string().optional().describe('Author name (defaults to AI Commenter)'),
-      workspaceRoot: z.string().optional().describe('Optional workspace root containing .markreview/'),
+      workspaceRoot: z.string().optional().describe('Optional workspace root containing .sideink/'),
     },
   },
   async ({ filePath, oldText, newText, rationale, lineHint, author, workspaceRoot }) => {
     const { absPath, content } = readMarkdownFile(filePath);
-    const resolvedRoot = workspaceRoot && fs.existsSync(workspaceRoot) ? path.resolve(workspaceRoot) : path.dirname(absPath);
-    const store = detectProtocolV2Store(absPath, resolvedRoot, false) || new MarkReviewProtocolStore(resolvedRoot, '.markreview');
+    if (oldText) {
+      const hits: number[] = [];
+      let pos = 0;
+      while (pos < content.length) {
+        const idx = content.indexOf(oldText, pos);
+        if (idx === -1) break;
+        hits.push(idx);
+        pos = idx + Math.max(1, oldText.length);
+      }
+      if (hits.length === 0) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `oldText not found in "${path.basename(absPath)}". Please re-read the file and pass an exact excerpt.` }],
+        };
+      }
+      if (hits.length > 1 && !lineHint) {
+        const hitLines = hits.slice(0, 6).map((idx) => content.slice(0, idx).split('\n').length);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `Ambiguous oldText (${hits.length} matches at lines ${hitLines.join(', ')}). Pass a longer excerpt or lineHint.` }],
+        };
+      }
+    }
+    const store = getUnifiedStoreForFile(absPath, workspaceRoot);
     store.ensureInitialized(detectDocumentFormat(absPath));
     const resolvedAuthor = (author || '').trim() || resolveDefaultAiAuthor();
     const autoLoc = oldText ? locateQuoteContextInMarkdown(content, oldText, lineHint) : { lineHint: lineHint || 1 };
@@ -1334,9 +1215,9 @@ server.registerTool(
 server.registerTool(
   'configure_md_review',
   {
-    title: 'Configure MarkReview Preferences & Onboarding',
+    title: 'Configure Sideink Preferences & Onboarding',
     description:
-      'Inspect or update persistent MarkReview user preferences (UI language, appearance theme, Track Changes color, serif font, export comment/Track Changes defaults, LaTeX annotation style, AI resolve habit), check python-docx availability, and mark first-run onboarding complete.',
+      'Inspect or update persistent Sideink user preferences (UI language, appearance theme, Track Changes color, serif font, export comment/Track Changes defaults, LaTeX annotation style, AI resolve habit), check python-docx availability, and mark first-run onboarding complete.',
     inputSchema: {
       language: z.enum(['auto', 'zh-CN', 'en']).optional().describe('UI language preference'),
       uiTheme: z.enum(['auto', 'light', 'dark']).optional().describe('UI light/dark appearance preference'),
@@ -1388,7 +1269,7 @@ server.registerTool(
 
     const pyEnv = args.checkEnvironment !== false ? await detectPythonDocxEnv(Boolean(args.checkEnvironment)) : null;
     const summary = [
-      `MarkReview preferences updated (onboarded: ${saved.onboarding.completed}).`,
+      `Sideink preferences updated (onboarded: ${saved.onboarding.completed}).`,
       `- language: ${saved.uiPrefs.language}, appearance: ${saved.uiPrefs.uiTheme}, markup: ${saved.uiPrefs.markupTheme}, serif: ${saved.uiPrefs.fontSerif}, lineNumbers: ${saved.uiPrefs.showLineNumbers}, zoom: ${saved.uiPrefs.zoomPercent}%`,
       `- export defaults: comments=${saved.uiPrefs.defaultExportComments}, trackChanges=${saved.uiPrefs.defaultExportTrackChanges}, latexStyle=${saved.uiPrefs.latexCommentStyle}`,
       `- aiResolveAfterEdit: ${saved.uiPrefs.aiResolveAfterEdit}`,
@@ -1655,9 +1536,9 @@ async function main() {
       },
       { autoOpenBrowser: !cliNoOpen },
     );
-    console.log(`[markreview] Interactive demo running at: ${res.url}`);
-    console.log(`[markreview] Sample paper: ${demo.filePath}`);
-    console.log('[markreview] Press Ctrl+C to stop.');
+    console.log(`[sideink] Interactive demo running at: ${res.url}`);
+    console.log(`[sideink] Sample paper: ${demo.filePath}`);
+    console.log('[sideink] Press Ctrl+C to stop.');
     return;
   }
 
@@ -1671,29 +1552,32 @@ async function main() {
       },
       { autoOpenBrowser: !cliNoOpen },
     );
-    console.log(`[markreview] Standalone reviewer running at: ${res.url}`);
+    console.log(`[sideink] Standalone reviewer running at: ${res.url}`);
     if (resolved.filePath) {
-      console.log(`[markreview] Target file: ${resolved.filePath}`);
+      console.log(`[sideink] Target file: ${resolved.filePath}`);
     }
     return;
   }
 
-  // Prevent bare interactive CLI runs (`npx markreview`) from silently hanging on stdio!
+  // Prevent bare interactive CLI runs (`npx sideink`) from silently hanging on stdio!
   if (process.stdin.isTTY && !cliForceStdio) {
-    console.log(`MarkReview v${SERVER_VERSION} — Interactive terminal detected (MCP stdio server expects a piped host).\n`);
+    console.log(`Sideink v${SERVER_VERSION} — Interactive terminal detected (MCP stdio server expects a piped host).\n`);
     console.log('Quick start:');
-    console.log('  npx -y markreview --demo           Try an interactive sample paper right now');
-    console.log('  npx -y markreview ./paper.md       Open a local Markdown file in your browser');
-    console.log('  npx -y markreview --help           See all CLI & MCP host setup commands');
-    console.log('  npx -y markreview --stdio          Force MCP stdio mode manually');
+    console.log('  npx -y sideink --demo           Try an interactive sample paper right now');
+    console.log('  npx -y sideink ./paper.md       Open a local Markdown file in your browser');
+    console.log('  npx -y sideink --help           See all CLI & MCP host setup commands');
+    console.log('  npx -y sideink --stdio          Force MCP stdio mode manually');
     process.exit(0);
   }
+
+  // P0-7: Strictly isolate stdout for MCP JSON-RPC frames — redirect any accidental console.log to stderr!
+  console.log = (...args: unknown[]) => console.error(...args);
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
 
 main().catch((err) => {
-  console.error('[md-review] Fatal server error:', err);
+  console.error('[sideink] Fatal server error:', err);
   process.exit(1);
 });
