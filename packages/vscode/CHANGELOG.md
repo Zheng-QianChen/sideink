@@ -1,9 +1,12 @@
 # Changelog
 
-## 0.9.0
+## [0.9.1] - 2026-12-15
+- **Auto-Rekey on Rename/Move**: Added `onDidRenameFiles` integration with `@sideink/core` (`rekeyDocument` + `rekeyDirectory`), plus `Sideink: Relink Moved Review Data` for external `git mv`.
+- **Workspace Multi-File Review Stream**: Sidebar now always displays `Other Workspace Files`, `.tex` chapter comment counts, `Unlinked / Moved` relink entries, and Activity Bar `badge` counts across multi-root workspaces.
+- **Native Comment & Proposal Fixes**: Fixed `comments/commentThread/context` menu visibility (`commentThreadIsEmpty` vs `!commentThreadIsEmpty`), aligned empty-selection quote offsets, hardened `applyProposal` against ambiguous matches and failed edits, and fixed `WordReviewProjectionPanel` callback rebinding on document switch.
+- **Security & Recovery**: Restricted Hover `isTrusted` to an explicit command whitelist (`enabledCommands`), added `Sideink: Restore Backup Before Last Reject All`, and added delete-thread confirmation.
+- **Native Word (`.docx`) Export & Bilingual UI (`zh` / `en`)**: Added zero-dependency pure-Node native OOXML `.docx` exporter (`<w:ins>`, `<w:del>`, `word/comments.xml`, embedded figures) and `sideink.language` (`auto` / `zh` / `en`) setting + quick switcher.
+- **Marketplace & Open VSX Ready**: Trimmed `keywords` to 5, refined `categories`, added `galleryBanner`, `qna`, `viewsWelcome`, `virtualWorkspaces: false`, and `vscode:prepublish`.
 
-- Rebranded cleanly to **Sideink** (`.sideink/` & `_sideink/` unified cross-client Protocol v2 with idempotent migration from `.md-review/` and `.markreview/`).
-- Upgraded `rejectHunk` to live-validated minimal-range `WorkspaceEdit` (preserving cursor, folds, and concurrent edits).
-- Moved thread/figure caches in-memory for zero synchronous disk I/O during typing; split baselines from content-addressed gzipped checkpoints (`local/checkpoints/`).
-- Fixed Windows CRLF offset-safe soft-wrap diffing and added fail-safe LaTeX tokenizer bounds (`verbatim`/`tabular`/`%` protection).
-- Fixed local image resolution in Read-Only Word Review View via `asWebviewUri`, added theme-aware `contributes.colors`, reduced default CodeLens to active cursor line, added multi-host MCP config wizard (VS Code / Cursor / Claude Code), and switched to official `@vscode/vsce` packaging.
+## [0.9.0] - 2026-12-14
+- Rebranded to **Sideink (边墨)** with unified `.sideink/` / `_sideink/` sidecar protocol, C2 logo, minimal-range `WorkspaceEdit`, theme-aware `ThemeColor` decorations, multi-page PDF figure annotation, and official `@vscode/vsce` packaging.

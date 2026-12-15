@@ -1,6 +1,6 @@
 {
   "name": "sideink",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "mcpName": "io.github.Zheng-QianChen/sideink",
   "description": "Sideink — Word-style Track Changes, margin comments & AI review for Markdown and LaTeX, with zero source pollution.",
   "license": "MIT",

@@ -2,10 +2,15 @@
   "name": "sideink",
   "displayName": "Sideink — Track Changes & Comments for Markdown & LaTeX",
   "description": "Word-style Track Changes, zero-pollution margin comments (.sideink/), visual figure box annotations, and AI review for Markdown (.md) and LaTeX (.tex) manuscripts.",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "publisher": "zheng-qianchen",
   "license": "MIT",
   "icon": "assets/icon.png",
+  "galleryBanner": {
+    "color": "#FAF8F3",
+    "theme": "light"
+  },
+  "qna": "https://github.com/Zheng-QianChen/sideink/issues",
   "repository": {
     "type": "git",
     "url": "https://github.com/Zheng-QianChen/sideink.git"
@@ -17,20 +22,14 @@
   "keywords": [
     "markdown",
     "latex",
-    "tex",
     "track-changes",
     "comments",
-    "academic-writing",
-    "review",
-    "ai",
-    "mcp",
-    "sideink"
+    "academic-writing"
   ],
   "categories": [
     "Other",
-    "Visualization",
-    "Linters",
-    "Formatters"
+    "Education",
+    "Visualization"
   ],
   "engines": {
     "vscode": "^1.85.0"
@@ -39,6 +38,10 @@
     "workspace"
   ],
   "capabilities": {
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "Sideink stores review threads in local workspace sidecar files (.sideink/)."
+    },
     "untrustedWorkspaces": {
       "supported": "limited",
       "description": "Sideink avoids spawning external PDF converters or writing MCP configs in untrusted workspaces."
@@ -154,6 +157,12 @@
         }
       ]
     },
+    "viewsWelcome": [
+      {
+        "view": "sideink.streamView",
+        "contents": "Open a `.md` or `.tex` manuscript to review Track Changes and zero-pollution margin comments (`.sideink/`).\n[Lock Track Changes Baseline](command:sideink.lockBaseline)\n[Configure AI MCP Bridge](command:sideink.configureMcpBridge)"
+      }
+    ],
     "commands": [
       {
         "command": "sideink.addComment",
@@ -186,6 +195,16 @@
         "icon": "$(clear-all)"
       },
       {
+        "command": "sideink.restorePreRejectBackup",
+        "title": "Sideink: Restore Backup Before Last Reject All",
+        "icon": "$(history)"
+      },
+      {
+        "command": "sideink.relinkOrphanData",
+        "title": "Sideink: Relink Moved Review Data to Active Document",
+        "icon": "$(link)"
+      },
+      {
         "command": "sideink.applyProposal",
         "title": "Sideink: Apply AI Edit Proposal",
         "icon": "$(sparkle)"
@@ -204,6 +223,11 @@
         "command": "sideink.openWordReviewView",
         "title": "Sideink: Open Read-Only Word Review View",
         "icon": "$(open-preview)"
+      },
+      {
+        "command": "sideink.exportDocx",
+        "title": "Sideink: Export Reviewed Word (.docx)",
+        "icon": "$(export)"
       },
       {
         "command": "sideink.jumpToPdf",
@@ -256,6 +280,11 @@
         "title": "Reply"
       },
       {
+        "command": "sideink.toggleLanguage",
+        "title": "Sideink: Switch Language (中 / EN)",
+        "icon": "$(globe)"
+      },
+      {
         "command": "sideink.quickMenu",
         "title": "Sideink: Quick Actions"
       }
@@ -305,25 +334,30 @@
       ],
       "view/title": [
         {
+          "command": "sideink.exportDocx",
+          "when": "view == sideink.streamView",
+          "group": "navigation@1"
+        },
+        {
           "command": "sideink.refreshStream",
           "when": "view == sideink.streamView",
-          "group": "navigation"
+          "group": "navigation@2"
         },
         {
           "command": "sideink.copyNotesForAi",
           "when": "view == sideink.streamView",
-          "group": "navigation"
+          "group": "navigation@3"
         }
       ],
       "comments/commentThread/context": [
         {
           "command": "sideink.submitNativeComment",
-          "when": "commentController == sideink && commentIsEmpty == false",
+          "when": "commentController == sideink && commentThreadIsEmpty && !commentIsEmpty",
           "group": "inline"
         },
         {
           "command": "sideink.replyNativeComment",
-          "when": "commentController == sideink && commentIsEmpty == false",
+          "when": "commentController == sideink && !commentThreadIsEmpty && !commentIsEmpty",
           "group": "inline"
         }
       ],
@@ -348,6 +382,12 @@
     "configuration": {
       "title": "Sideink",
       "properties": {
+        "sideink.language": {
+          "type": "string",
+          "enum": ["auto", "zh", "en"],
+          "default": "auto",
+          "description": "Interface language for Sideink sidebar, CodeLens, hover cards, and Word Review View ('auto' follows VS Code display language)."
+        },
         "sideink.authorName": {
           "type": "string",
           "default": "Author",
@@ -380,6 +420,8 @@
   },
   "scripts": {
     "typecheck": "node ../../node_modules/typescript/lib/tsc.js -p tsconfig.json --noEmit",
+    "compile": "node ../../scripts/build-vscode.mjs --compile-only",
+    "vscode:prepublish": "npm run compile",
     "build": "node ../../scripts/build-vscode.mjs"
   }
 }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../../..');
@@ -20,6 +21,8 @@ const {
   extractSectionHeadingAtLine,
   withShortDirLock,
   sha256Text,
+  resolveUniqueProposalRange,
+  exportMarkdownToDocx,
 } = coreMod;
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sideink-core-test-'));
@@ -345,6 +348,164 @@ try {
     assert.equal(hunks.length, 2);
     assert.ok(elapsedMs < 150, `50k-word diff exceeded fast ceiling (${elapsedMs.toFixed(1)} ms)`);
     console.log(`[PASS] 6. 50k-word manuscript diff latency verified (${elapsedMs.toFixed(1)} ms for ${(docA.length / 1024).toFixed(0)} KiB text)`);
+  }
+
+  // 7. v0.9.1 P0: rekeyDocument, rekeyDirectory (segment boundary + idempotency + case-only + conflict guard) & orphan relink
+  {
+    const ws = path.join(tmpRoot, 'ws-rekey');
+    fs.mkdirSync(path.join(ws, 'ch01'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'ch01-extra'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'manuscript'), { recursive: true });
+
+    const f1 = path.join(ws, 'ch01', 'Intro.md');
+    const fExtra = path.join(ws, 'ch01-extra', 'Notes.md');
+    const fConflict = path.join(ws, 'manuscript', 'existing.md');
+    fs.writeFileSync(f1, '# Intro\nOriginal text here.\n', 'utf8');
+    fs.writeFileSync(fExtra, '# Extra\nDo not touch.\n', 'utf8');
+    fs.writeFileSync(fConflict, '# Existing\nDifferent paper.\n', 'utf8');
+
+    const store = new SideinkProtocolStore(ws, '_sideink');
+    assert.equal(store.hasSidecarData(), false);
+    assert.equal(store.readBaseline(f1), null);
+    assert.equal(store.hasSidecarData(), false, 'readBaseline must remain strictly read-only without creating _sideink/');
+
+    store.setBaseline(f1, '# Intro\nOriginal text here.\n', 'Init');
+    store.recordCheckpoint(f1, '# Intro\nEdited draft.\n', 'human', 'Before reject-all');
+    store.createThread(f1, {
+      anchor: { kind: 'text', quote: 'Original text', prefix: '', suffix: '', sectionPath: 'Intro', lineHint: 2 },
+      quote: 'Original text',
+      body: 'Tighten intro claim',
+      author: 'Reviewer',
+    });
+    store.createProposal(f1, {
+      baseSha256: 'abc',
+      oldText: 'Original text',
+      newText: 'Sharper text',
+      lineHint: 2,
+      rationale: 'Clarity',
+      author: 'AI Commenter',
+    });
+    store.setBaseline(fExtra, '# Extra\nDo not touch.\n', 'Init');
+    store.setBaseline(fConflict, '# Existing\nDifferent paper.\n', 'Existing');
+    store.createThread(fConflict, {
+      anchor: { kind: 'text', quote: 'Different', prefix: '', suffix: '', sectionPath: 'Existing', lineHint: 2 },
+      quote: 'Different',
+      body: 'Keep existing',
+      author: 'Author',
+    });
+
+    fs.writeFileSync(path.join(store.threadsDir, 'fake (conflicted copy).json'), '{"corrupt":true}', 'utf8');
+    assert.equal(store.countSyncConflictFiles(), 1);
+
+    const f1Lower = path.join(ws, 'ch01', 'intro.md');
+    const caseRes = store.rekeyDocument(f1, f1Lower);
+    assert.equal(caseRes.status, 'applied');
+    assert.equal(caseRes.movedThreads, 1);
+    assert.equal(caseRes.movedProposals, 1);
+    assert.equal(store.listThreads(f1Lower, { forceDisk: true })[0].docRelPath, 'ch01/intro.md');
+
+    const movedDir = path.join(ws, 'manuscript', 'ch01');
+    fs.renameSync(path.join(ws, 'ch01'), movedDir);
+    const f1Moved = path.join(movedDir, 'intro.md');
+    const dirRes1 = store.rekeyDirectory(path.join(ws, 'ch01'), movedDir);
+    assert.equal(dirRes1.status, 'applied');
+    assert.equal(dirRes1.movedDocs, 1);
+    const dirRes2 = store.rekeyDocument(f1Lower, f1Moved);
+    assert.equal(dirRes2.status, 'noop', 'Second rekey after folder move must be idempotent noop');
+    assert.equal(store.listThreads(f1Moved, { forceDisk: true }).length, 1);
+    assert.ok(store.readBaseline(fExtra), 'ch01-extra must NOT be touched when renaming ch01');
+    assert.ok(store.getLatestCheckpointByLabel(f1Moved, 'reject-all'), 'Checkpoints must survive folder rekey');
+
+    const confRes = store.rekeyDocument(f1Moved, fConflict);
+    assert.equal(confRes.status, 'conflict');
+    assert.equal(confRes.conflicts.length, 1);
+    assert.equal(store.listThreads(f1Moved, { forceDisk: true }).length, 1, 'Source data preserved on conflict');
+    assert.equal(store.listThreads(fConflict, { forceDisk: true }).length, 1, 'Target data preserved on conflict');
+
+    const fExternalMoved = path.join(ws, 'manuscript', 'relocated.md');
+    fs.renameSync(f1Moved, fExternalMoved);
+    const summaries = store.listWorkspaceSummaries({ forceDisk: true });
+    assert.ok(summaries.some((s) => s.docRelPath === 'manuscript/ch01/intro.md' && s.existsOnDisk === false));
+    const orphanHits = store.findOrphanMatchesForFile(fExternalMoved, fs.readFileSync(fExternalMoved, 'utf8'));
+    assert.equal(orphanHits[0]?.matchReason, 'content-hash');
+    assert.equal(orphanHits[0]?.oldRelPath, 'manuscript/ch01/intro.md');
+
+    console.log('[PASS] 7. v0.9.1 P0 rekeyDocument/rekeyDirectory, case-only, conflict guard, lazy zero-mkdir & orphan match');
+  }
+
+  // 8. Shared Safe Proposal Target Matcher (fixes duplicate-text ambiguity & lineHint selection!)
+  {
+    const doc = 'Line 1: alpha\nLine 2: target phrase\nLine 3: middle\nLine 4: middle\nLine 5: middle\nLine 6: middle\nLine 7: target phrase\n';
+    assert.equal(resolveUniqueProposalRange(doc, 'missing').reason, 'not_found');
+    assert.equal(resolveUniqueProposalRange(doc, 'target phrase').reason, 'ambiguous', 'Must reject ambiguous duplicate without close lineHint');
+    const hit2 = resolveUniqueProposalRange(doc, 'target phrase', 7);
+    assert.equal(hit2.ok, true);
+    assert.equal(doc.slice(hit2.start, hit2.end), 'target phrase');
+    assert.ok(hit2.start > doc.indexOf('Line 6'), 'Must select the 2nd occurrence at line 7, not the 1st!');
+    console.log('[PASS] 8. Safe proposal matcher (unique/ambiguous/lineHint disambiguation)');
+  }
+
+  // 9. Zero-Dependency Pure-Node Native Word (.docx) OOXML Exporter (Track Changes + Comments + Tables + Embedded PNG)
+  {
+    const docxWs = path.join(tmpRoot, 'docx-ws');
+    fs.mkdirSync(docxWs, { recursive: true });
+    const png1x1 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8nEAAAAASUVORK5CYII=',
+      'base64',
+    );
+    fs.writeFileSync(path.join(docxWs, 'fig1.png'), png1x1);
+    const mdAbs = path.join(docxWs, 'draft.md');
+    const baseMd = '---\ntitle: Sample Manuscript\nauthor: Reviewer A\n---\n\n# Intro\n\nOriginal baseline text here.\n\n![Figure 1](fig1.png)\n';
+    const curMd = '---\ntitle: Sample Manuscript\nauthor: Reviewer A\n---\n\n# Intro\n\nRevised improved text here.\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n![Figure 1](fig1.png)\n';
+    fs.writeFileSync(mdAbs, curMd, 'utf8');
+    const store = new SideinkProtocolStore(docxWs, '.sideink');
+    store.setBaseline(mdAbs, baseMd, 'v0');
+    const thr = store.createThread(mdAbs, {
+      anchor: { kind: 'text', quote: 'improved text', prefix: 'Revised ', suffix: ' here.' },
+      quote: 'improved text',
+      body: 'Verify wording clarity.',
+      author: 'AI Commenter',
+      authorRole: 'ai',
+      category: 'polish',
+      lineHint: 8,
+    });
+    store.replyToThread(mdAbs, thr.id, { author: 'Author', authorRole: 'human', body: 'Done.' });
+
+    const res = exportMarkdownToDocx({
+      absFilePath: mdAbs,
+      content: curMd,
+      baselineContent: baseMd,
+      threads: store.listThreads(mdAbs),
+      workspaceRoot: docxWs,
+      defaultAuthor: 'Author',
+    });
+    assert.ok(fs.existsSync(res.outputPath), 'Exported .docx file must exist');
+    assert.equal(res.anchoredComments, 1, 'Expected 1 anchored native Word comment');
+    assert.equal(res.embeddedFigures, 1, 'Expected 1 embedded PNG figure');
+    assert.ok(res.hunkCount >= 1, 'Expected Track Changes hunks');
+
+    const buf = fs.readFileSync(res.outputPath);
+    const zipEntries = new Map();
+    let off = 0;
+    while (off + 30 <= buf.length && buf.readUInt32LE(off) === 0x04034b50) {
+      const method = buf.readUInt16LE(off + 8);
+      const compSize = buf.readUInt32LE(off + 18);
+      const nameLen = buf.readUInt16LE(off + 26);
+      const extraLen = buf.readUInt16LE(off + 28);
+      const name = buf.subarray(off + 30, off + 30 + nameLen).toString('utf8');
+      const dataStart = off + 30 + nameLen + extraLen;
+      const payload = buf.subarray(dataStart, dataStart + compSize);
+      zipEntries.set(name, method === 8 ? zlib.inflateRawSync(payload) : payload);
+      off = dataStart + compSize;
+    }
+    const docXml = zipEntries.get('word/document.xml')?.toString('utf8') || '';
+    const comXml = zipEntries.get('word/comments.xml')?.toString('utf8') || '';
+    assert.ok(docXml.includes('<w:ins ') && docXml.includes('<w:del ') && docXml.includes('<w:delText'), 'Native OOXML <w:ins>/<w:del>/<w:delText> missing');
+    assert.ok(docXml.includes('<w:commentRangeStart w:id="1"/>') && docXml.includes('<w:commentReference w:id="1"/>'), 'Anchored Word comment markers missing');
+    assert.ok(docXml.includes('<w:tbl>') && docXml.includes('<w:drawing>'), 'Table and embedded figure drawing missing');
+    assert.ok(comXml.includes('Verify wording clarity.') && comXml.includes('Done.'), 'word/comments.xml body & reply missing');
+    assert.ok(zipEntries.has('word/media/image1.png'), 'word/media/image1.png missing from ZIP');
+    console.log(`[PASS] 9. Zero-dep native Word (.docx) OOXML exporter (${(res.bytes / 1024).toFixed(1)} KiB, ins/del/comments/table/PNG verified!)`);
   }
 
   console.log('\n=== ALL @sideink/core P0 TESTS PASSED ===');

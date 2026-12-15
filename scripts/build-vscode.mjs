@@ -98,8 +98,18 @@ if (!fs.existsSync(iconPngPath)) {
   fs.writeFileSync(iconPngPath, buildFallbackSideinkIconPng());
 }
 
-// 3. Copy LICENSE for standalone VSIX packaging & clean legacy markreview VSIX artifacts
+// 3. Copy LICENSE for standalone VSIX packaging
 fs.copyFileSync(path.join(root, 'LICENSE'), path.join(vsDir, 'LICENSE'));
+
+if (process.argv.includes('--compile-only')) {
+  const jsKiB = (fs.statSync(outJs).size / 1024).toFixed(1);
+  console.log(`[build-vscode] Compiled dist/extension.js (${jsKiB} KiB) [--compile-only]`);
+  if (fs.readFileSync(outJs, 'utf8').includes('@codemirror/view')) {
+    throw new Error('Zero-CM6 invariant violated in Sideink VS Code bundle!');
+  }
+  process.exit(0);
+}
+
 for (const f of fs.readdirSync(distDir)) {
   if (f.endsWith('.vsix')) {
     try { fs.unlinkSync(path.join(distDir, f)); } catch {}

@@ -1,6 +1,6 @@
 {
   "name": "sideink-obsidian",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "private": true,
   "description": "Ultra-light desktop-only Obsidian plugin for Sideink (.sideink/ & _sideink/): native Review Stream sidebar, O2-Lite Read-Only Word Review Leaf with Obsidian MarkdownRenderer, Track Changes & AI Commenter loop.",
   "license": "MIT",

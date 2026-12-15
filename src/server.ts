@@ -63,7 +63,7 @@ function getUnifiedStoreForFile(absFilePath: string, workspaceRoot?: string): Si
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const SERVER_VERSION = '0.9.0';
+const SERVER_VERSION = '0.9.1';
 
 function printCliHelp(): void {
   console.log(`Sideink v${SERVER_VERSION} — Word-style Track Changes, margin comments & AI review for Markdown and LaTeX

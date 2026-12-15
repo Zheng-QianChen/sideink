@@ -1,11 +1,11 @@
 {
   "name": "md-review",
   "displayName": "Sideink",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Sideink — Word-style Track Changes, zero-pollution margin comments (.sideink/), visual figure box annotations, AI Commenter role, and Word (.docx) / LaTeX (.tex) export for Markdown & LaTeX.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Open my paper Markdown file in MarkReview so I can add Word-style comments",
+    "Open my paper Markdown file in Sideink so I can add Word-style comments",
     "Read all open review comments on this paper, revise the Markdown, and show Track Changes",
     "Export this reviewed Markdown paper to Word (.docx) with native comments & Track Changes, or LaTeX (.tex) with inline annotations"
   ]

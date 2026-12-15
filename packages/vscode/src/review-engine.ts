@@ -259,11 +259,18 @@ export class VsCodeReviewEngine {
     endOffset: number;
   } {
     const content = doc.getText();
-    const startOffset = doc.offsetAt(range.start);
-    const endOffset = doc.offsetAt(range.end);
+    let startOffset = doc.offsetAt(range.start);
+    let endOffset = doc.offsetAt(range.end);
     let quote = content.slice(startOffset, endOffset).trim();
     if (!quote) {
-      quote = doc.lineAt(range.start.line).text.trim();
+      const lineObj = doc.lineAt(range.start.line);
+      const rawLine = lineObj.text;
+      const trimmed = rawLine.trim();
+      const leadSpaces = rawLine.indexOf(trimmed);
+      const lineStartOff = doc.offsetAt(new vscode.Position(range.start.line, Math.max(0, leadSpaces)));
+      quote = trimmed;
+      startOffset = lineStartOff;
+      endOffset = lineStartOff + trimmed.length;
     }
     const prefix = content.slice(Math.max(0, startOffset - 40), startOffset);
     const suffix = content.slice(endOffset, Math.min(content.length, endOffset + 40));

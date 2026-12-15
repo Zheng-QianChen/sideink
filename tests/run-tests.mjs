@@ -65,9 +65,9 @@ try {
   // 1. Diff Engine v2 (CJK + English + LaTeX + 200 fuzz invariants)
   {
     // 1a. Chinese prepended sentence sharing chars ("在单")
-    const baseZh = '在单个活跃格 $m$ 的单轮尝试中，算法提供两种精确提议机制：';
+    const baseZh = '在单个文档段落 $m$ 的单轮校对中，算法提供两种精确修订方案：';
     const curZh =
-      '插件并行采样时要求指明交换的原子对的距离以构建隔离盒子，在只抽取异种原子的情况下，提议机制需要单独说明。在单个活跃格 $m$ 的单轮尝试中，提供两种精确提议机制：';
+      '系统并行批改时要求指明相邻字符的偏移以构建索引缓存，在只检查中文标点的情况下，修订方案需要单独说明。在单个文档段落 $m$ 的单轮校对中，提供两种精确修订方案：';
     const hZh = lib.computeRevisions(baseZh, curZh);
     assert.equal(hZh.length, 2);
     assert.equal(hZh[0].type, 'insert');
@@ -132,14 +132,14 @@ try {
   fs.writeFileSync(path.join(figDir, 'fig 1.png'), png1x1);
   fs.writeFileSync(
     bibPath,
-    `@article{wang2024,\n  author = {Wei Wang and Li Zhang},\n  title = {Local MD/MC Algorithms},\n  journal = {Acta Materialia},\n  year = {2024}\n}\n`,
+    `@article{wang2024,\n  author = {Wei Wang and Li Zhang},\n  title = {Plain-Text Collaborative Reviewing},\n  journal = {Journal of Academic Tools},\n  year = {2024}\n}\n`,
     'utf8',
   );
 
   const baselineMd = `---
-title: Local Hybrid MD/MC Framework
+title: Plain-Text Academic Review Workflow
 author: Tester
-abstract: We study the core algorithmic framework for large-scale alloy simulations.
+abstract: We study lightweight plain-text reviewing workflows for collaborative technical writing.
 bibliography: refs.bib
 ---
 
@@ -176,7 +176,7 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
     sc.comments.push(
       {
         id: 'c_abs',
-        quote: 'core algorithmic framework',
+        quote: 'plain-text reviewing workflows',
         prefix: '',
         suffix: '',
         headingContext: 'Abstract',
@@ -374,7 +374,7 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
         name: 'add_review_comment',
         arguments: {
           filePath: mdPath,
-          quote: 'large-scale alloy simulations',
+          quote: 'collaborative technical writing',
           body: 'Consider adding strong-scaling efficiency numbers alongside weak scaling.',
           category: 'question',
         },
@@ -563,7 +563,7 @@ The budget is $50-$100 per run [@wang2024]. We evaluate baseline convergence her
         const pyCmd = pyTokens[0];
         const pyPrefix = pyTokens.slice(1);
         const pyInspect =
-          'import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); doc=z.read("word/document.xml").decode(); com=z.read("word/comments.xml").decode() if "word/comments.xml" in z.namelist() else ""; print(int("<w:ins " in doc), int("<w:del " in doc), int("<w:delText" in doc), int("Clarify scaling complexity" in com), int("Enlarge legend font" in com), int("Local MD/MC Algorithms" in doc), int("附：未直接定位到正文的审阅批注" not in doc), int("\\ue010" not in doc))';
+          'import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); doc=z.read("word/document.xml").decode(); com=z.read("word/comments.xml").decode() if "word/comments.xml" in z.namelist() else ""; print(int("<w:ins " in doc), int("<w:del " in doc), int("<w:delText" in doc), int("Clarify scaling complexity" in com), int("Enlarge legend font" in com), int("Plain-Text Collaborative Reviewing" in doc), int("附：未直接定位到正文的审阅批注" not in doc), int("\\ue010" not in doc))';
         const flags = execFileSync(pyCmd, [...pyPrefix, '-c', pyInspect, outDocx], { encoding: 'utf8' }).trim();
         assert.equal(flags, '1 1 1 1 1 1 1 1', `Expected native OOXML ins/del/delText/comments/figComment/refs/no-appendix/no-pua; got: ${flags}`);
 

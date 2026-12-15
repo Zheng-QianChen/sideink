@@ -1,6 +1,6 @@
 {
   "name": "@sideink/core",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "private": true,
   "description": "Zero-DOM core engine for Sideink: .sideink/ Protocol v2 single-thread sidecar store, gzipped content-addressed checkpoints, os.tmpdir atomic CAS lock, CRLF-safe academic Markdown/LaTeX soft-wrap diff3 engine, and multi-file .tex project graph.",
   "license": "MIT",

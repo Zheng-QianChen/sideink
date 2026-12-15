@@ -116,8 +116,59 @@ export interface DocumentBaselineV2 {
   baselineSha256: string;
   updatedAt: string;
   label: string;
+  lastKnownSha256?: string;
+  lastKnownSize?: number;
+  lastKnownMtimeMs?: number;
   /** Lightweight metadata index only — full historical text lives in compressed `local/checkpoints/<docKey>/<sha256>.txt.gz`! */
   checkpoints: CheckpointMeta[];
+}
+
+export interface RekeyConflict {
+  oldRelPath: string;
+  newRelPath: string;
+  oldKey: string;
+  newKey: string;
+  reason: string;
+}
+
+export interface RekeyResult {
+  status: 'applied' | 'noop' | 'conflict';
+  movedDocs: number;
+  movedThreads: number;
+  movedProposals: number;
+  movedBaselines: number;
+  conflicts: RekeyConflict[];
+}
+
+export interface WorkspaceDocSummary {
+  docKey: string;
+  docRelPath: string;
+  absPath: string;
+  format: DocumentFormat;
+  openComments: number;
+  resolvedComments: number;
+  pendingProposals: number;
+  hasBaseline: boolean;
+  existsOnDisk: boolean;
+  possiblyChanged: boolean;
+  baselineSha256?: string;
+  latestActivityAt: string;
+}
+
+export interface OrphanDocInfo {
+  oldDocKey: string;
+  oldRelPath: string;
+  openComments: number;
+  hasBaseline: boolean;
+  matchReason: 'case-only-path' | 'content-hash' | 'orphan';
+}
+
+export interface ProposalMatchResult {
+  ok: boolean;
+  start?: number;
+  end?: number;
+  reason?: 'not_found' | 'ambiguous';
+  occurrences?: number;
 }
 
 export interface TexProjectFileNode {

@@ -5,10 +5,13 @@ import {
   SideinkProtocolStore,
   acceptHunkOnBaseline,
   computeMinimalEditRange,
+  exportMarkdownToDocx,
   rejectHunkWithMerge,
+  resolveUniqueProposalRange,
   type ReviewThreadV2,
 } from '../../core/src/index.js';
 import { openFigureAnnotatorWebview } from './figure-webview.js';
+import { getVsCodeStrings, resolveVsCodeLang } from './i18n.js';
 import { VsCodeReviewEngine, type DocumentReviewSnapshot } from './review-engine.js';
 import { SideinkStreamProvider } from './stream-view.js';
 import { WordReviewProjectionPanel } from './word-preview-webview.js';
@@ -68,7 +71,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const tombstoneDeco = vscode.window.createTextEditorDecorationType({
     after: {
       contentText: ' 💬×',
-      color: '#dc2626',
+      color: new vscode.ThemeColor('sideink.deletionOverview'),
       fontWeight: '600',
     },
   });
@@ -189,7 +192,7 @@ export function activate(context: vscode.ExtensionContext): void {
           renderOptions: {
             before: {
               contentText: ` −${clipped} `,
-              color: '#dc2626',
+              color: new vscode.ThemeColor('sideink.deletionOverview'),
               backgroundColor: 'rgba(220, 38, 38, 0.11)',
               textDecoration: 'line-through',
               margin: '0 4px 0 0',
@@ -214,10 +217,10 @@ export function activate(context: vscode.ExtensionContext): void {
     }
 
     for (const prop of snap.proposals) {
-      const idx = prop.oldText ? snap.content.indexOf(prop.oldText) : -1;
-      if (idx !== -1) {
+      const m = resolveUniqueProposalRange(snap.content, prop.oldText, prop.lineHint);
+      if (m.ok && m.start !== undefined && m.end !== undefined && m.end > m.start) {
         propRanges.push({
-          range: new vscode.Range(doc.positionAt(idx), doc.positionAt(idx + prop.oldText.length)),
+          range: new vscode.Range(doc.positionAt(m.start), doc.positionAt(m.end)),
         });
       } else {
         const ln = Math.max(0, Math.min(doc.lineCount - 1, (prop.lineHint || 1) - 1));
@@ -252,12 +255,18 @@ export function activate(context: vscode.ExtensionContext): void {
     syncNativeCommentThreads(target.document, snap);
     streamProvider.update(snap);
     codeLensEmitter.fire();
+    const t = getVsCodeStrings();
+    try {
+      const wsOpen = streamProvider.getWorkspaceOpenCount();
+      treeView.badge = wsOpen > 0 ? { value: wsOpen, tooltip: t.badgeTooltip(wsOpen) } : undefined;
+    } catch {
+      // older host without badge support
+    }
 
-    const openNotes = snap.threads.filter((t) => t.status === 'open').length;
+    const openNotes = snap.threads.filter((thr) => thr.status === 'open').length;
     const changes = snap.hunks.length;
     const props = snap.proposals.length;
-    const conflictTag = snap.conflictBothDirs ? ' · $(warning) dual dir' : '';
-    statusBar.text = `$(book) Sideink · ${openNotes} notes · ${changes} changes${props > 0 ? ` · ${props} proposals` : ''}${conflictTag}`;
+    statusBar.text = t.statusBar(openNotes, changes, props, snap.conflictBothDirs);
     statusBar.show();
 
     if (wordPreview.isOpenFor(snap.absPath)) {
@@ -271,6 +280,7 @@ export function activate(context: vscode.ExtensionContext): void {
             hunkId,
           );
         },
+        () => void vscode.commands.executeCommand('sideink.exportDocx', snap.absPath),
       );
     }
   }
@@ -283,30 +293,41 @@ export function activate(context: vscode.ExtensionContext): void {
     void vscode.window.showTextDocument(editor.document, editor.viewColumn);
   }
 
-  // ==================== Rich Interactive HoverProvider (isTrusted = true) ====================
+  // ==================== Rich Interactive HoverProvider (Strict Command Whitelist!) ====================
   const hoverProvider = vscode.languages.registerHoverProvider(SUPPORTED_SELECTOR, {
     provideHover(document, position) {
       const snap = snapshots.get(document.uri.fsPath.toLowerCase()) || engine.computeDocumentSnapshot(document);
       if (!snap) return null;
       const offset = document.offsetAt(position);
       const md = new vscode.MarkdownString();
-      md.isTrusted = true;
+      md.isTrusted = {
+        enabledCommands: ['sideink.acceptHunk', 'sideink.rejectHunk', 'sideink.annotateFigure', 'sideink.copyNotesForAi'],
+      };
       md.supportThemeIcons = true;
       let hasContent = false;
 
+      const t = getVsCodeStrings();
       for (const h of snap.hunks) {
         const hit =
           (offset >= h.newStart && offset <= Math.max(h.newEnd, h.newStart + 1)) ||
           (h.type === 'delete' && position.line + 1 === h.newLine && Math.abs(offset - h.newStart) <= 2);
         if (hit) {
           hasContent = true;
-          md.appendMarkdown(`**$(diff) Sideink Track Change** (\`${h.type}\`)\n\n`);
-          if (h.oldText) md.appendMarkdown(`- **Was:** ~~${h.oldText.replace(/\r?\n/g, ' ↵ ').slice(0, 320)}~~\n`);
-          if (h.newText) md.appendMarkdown(`- **Now:** **${h.newText.replace(/\r?\n/g, ' ↵ ').slice(0, 320)}**\n`);
+          md.appendMarkdown(`**$(diff) ${t.hoverTrackChange}** (\`${h.type}\`)\n\n`);
+          if (h.oldText) {
+            md.appendMarkdown(`- **${t.hoverWas}** `);
+            md.appendText(h.oldText.replace(/\r?\n/g, ' ↵ ').slice(0, 320));
+            md.appendMarkdown('\n');
+          }
+          if (h.newText) {
+            md.appendMarkdown(`- **${t.hoverNow}** `);
+            md.appendText(h.newText.replace(/\r?\n/g, ' ↵ ').slice(0, 320));
+            md.appendMarkdown('\n');
+          }
           const acceptArgs = encodeURIComponent(JSON.stringify([snap.absPath, h.id]));
           const rejectArgs = encodeURIComponent(JSON.stringify([snap.absPath, h.id]));
           md.appendMarkdown(
-            `\n[$(check) Accept](command:sideink.acceptHunk?${acceptArgs}) &nbsp;|&nbsp; [$(discard) Reject (diff3 Safe)](command:sideink.rejectHunk?${rejectArgs})\n\n---\n\n`,
+            `\n[$(check) ${t.hoverAccept}](command:sideink.acceptHunk?${acceptArgs}) &nbsp;|&nbsp; [$(discard) ${t.hoverReject}](command:sideink.rejectHunk?${rejectArgs})\n\n---\n\n`,
           );
           break;
         }
@@ -318,12 +339,20 @@ export function activate(context: vscode.ExtensionContext): void {
         if (offset >= a.from && offset <= Math.max(a.to, a.from + 1)) {
           hasContent = true;
           const badge = thr.authorRole === 'ai' ? '$(sparkle) ' : '$(comment) ';
-          md.appendMarkdown(`**${badge}${thr.author}** · \`${thr.category}\` (${thr.status})\n\n${thr.body}\n\n`);
+          md.appendMarkdown(`**${badge}`);
+          md.appendText(thr.author);
+          md.appendMarkdown(`** · \`${thr.category}\` (${thr.status})\n\n`);
+          md.appendText(thr.body);
+          md.appendMarkdown('\n\n');
           for (const r of thr.replies) {
-            md.appendMarkdown(`> **${r.author}:** ${r.body}\n\n`);
+            md.appendMarkdown('> **');
+            md.appendText(r.author);
+            md.appendMarkdown(':** ');
+            md.appendText(r.body);
+            md.appendMarkdown('\n\n');
           }
           const copyArgs = encodeURIComponent(JSON.stringify([snap.absPath]));
-          md.appendMarkdown(`[$(copy) Copy Open Notes for AI](command:sideink.copyNotesForAi?${copyArgs})\n\n---\n\n`);
+          md.appendMarkdown(`[$(copy) ${t.hoverCopyAi}](command:sideink.copyNotesForAi?${copyArgs})\n\n---\n\n`);
         }
       }
 
@@ -418,7 +447,7 @@ export function activate(context: vscode.ExtensionContext): void {
           hasContent = true;
           const figArgs = encodeURIComponent(JSON.stringify([snap.absPath, rawSrc, position.line + 1, page]));
           md.appendMarkdown(
-            `**$(file-media) Figure:** \`${rawSrc}\`${page ? ` (page ${page})` : ''} &nbsp; [$(edit) Box-Annotate Figure](command:sideink.annotateFigure?${figArgs})\n\n`,
+            `**$(file-media) ${t.hoverFigure}** \`${rawSrc}\`${page ? ` (page ${page})` : ''} &nbsp; [$(edit) ${t.hoverBoxAnnotate}](command:sideink.annotateFigure?${figArgs})\n\n`,
           );
         }
       }
@@ -445,17 +474,18 @@ export function activate(context: vscode.ExtensionContext): void {
           ? snap.hunks.slice(0, 40)
           : snap.hunks.filter((h) => Math.abs(h.newLine - activeLine) <= 1).slice(0, 4);
 
+      const t = getVsCodeStrings();
       for (const h of hunksToShow) {
         const ln = Math.max(0, Math.min(document.lineCount - 1, h.newLine - 1));
         const r = new vscode.Range(ln, 0, ln, 0);
         lenses.push(
           new vscode.CodeLens(r, {
-            title: '$(check) Accept',
+            title: t.lensAccept,
             command: 'sideink.acceptHunk',
             arguments: [snap.absPath, h.id],
           }),
           new vscode.CodeLens(r, {
-            title: '$(discard) Reject',
+            title: t.lensReject,
             command: 'sideink.rejectHunk',
             arguments: [snap.absPath, h.id],
           }),
@@ -467,12 +497,12 @@ export function activate(context: vscode.ExtensionContext): void {
         const r = new vscode.Range(ln, 0, ln, 0);
         lenses.push(
           new vscode.CodeLens(r, {
-            title: `$(sparkle) Apply AI Proposal (${p.author})`,
+            title: t.lensApplyProposal(p.author),
             command: 'sideink.applyProposal',
             arguments: [snap.absPath, p.id],
           }),
           new vscode.CodeLens(r, {
-            title: '$(close) Dismiss',
+            title: t.lensDismiss,
             command: 'sideink.dismissProposal',
             arguments: [snap.absPath, p.id],
           }),
@@ -484,7 +514,7 @@ export function activate(context: vscode.ExtensionContext): void {
           const ln = Math.max(0, Math.min(document.lineCount - 1, f.line - 1));
           lenses.push(
             new vscode.CodeLens(new vscode.Range(ln, 0, ln, 0), {
-              title: `$(file-media) Box-Annotate Figure${f.isVectorPdf ? ` (PDF${f.page ? ` p.${f.page}` : ''})` : ''}`,
+              title: t.lensBoxFigure(f.isVectorPdf ? ` (PDF${f.page ? ` p.${f.page}` : ''})` : ''),
               command: 'sideink.annotateFigure',
               arguments: [snap.absPath, f.rawSrc, f.line, f.page],
             }),
@@ -495,7 +525,7 @@ export function activate(context: vscode.ExtensionContext): void {
           const ln = Math.max(0, Math.min(document.lineCount - 1, f.line - 1));
           lenses.push(
             new vscode.CodeLens(new vscode.Range(ln, 0, ln, 0), {
-              title: '$(file-media) Box-Annotate Figure',
+              title: t.lensBoxFigure(''),
               command: 'sideink.annotateFigure',
               arguments: [snap.absPath, f.rawSrc, f.line],
             }),
@@ -681,9 +711,11 @@ export function activate(context: vscode.ExtensionContext): void {
       refreshEditor();
     }),
 
-    vscode.commands.registerCommand('sideink.deleteThread', (thread: vscode.CommentThread) => {
+    vscode.commands.registerCommand('sideink.deleteThread', async (thread: vscode.CommentThread) => {
       const meta = threadMetaMap.get(thread);
       if (!meta) return;
+      const ok = await vscode.window.showWarningMessage('Delete this Sideink comment thread?', { modal: true }, 'Delete');
+      if (ok !== 'Delete') return;
       engine.getStoreForFile(meta.workspaceRoot, meta.absPath).store.deleteThread(meta.absPath, meta.threadId);
       thread.dispose();
       refreshEditor();
@@ -709,7 +741,12 @@ export function activate(context: vscode.ExtensionContext): void {
       const editor = vscode.window.activeTextEditor;
       if (!editor || editor.document.uri.scheme !== 'file') return;
       const wsRoot = engine.resolveWorkspaceRoot(editor.document.uri.fsPath);
-      engine.getStoreForFile(wsRoot, editor.document.uri.fsPath).store.setBaseline(
+      const { store } = engine.getStoreForFile(wsRoot, editor.document.uri.fsPath);
+      const oldBl = store.readBaseline(editor.document.uri.fsPath);
+      if (oldBl) {
+        store.recordCheckpoint(editor.document.uri.fsPath, oldBl.baselineContent, 'baseline', 'Baseline before Accept All');
+      }
+      store.setBaseline(
         editor.document.uri.fsPath,
         editor.document.getText(),
         'Accepted All',
@@ -725,8 +762,8 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!snap || snap.hunks.length === 0) return;
       const ok = await vscode.window.showWarningMessage(
         `Revert all ${snap.hunks.length} tracked change(s) back to baseline? (Current text is auto-saved as a compressed checkpoint.)`,
+        { modal: true },
         'Revert All',
-        'Cancel',
       );
       if (ok !== 'Revert All') return;
       const { store } = engine.getStoreForFile(snap.workspaceRoot, snap.absPath);
@@ -743,6 +780,71 @@ export function activate(context: vscode.ExtensionContext): void {
       refreshEditor(editor);
     }),
 
+    vscode.commands.registerCommand('sideink.restorePreRejectBackup', async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.uri.scheme !== 'file') return;
+      const wsRoot = engine.resolveWorkspaceRoot(editor.document.uri.fsPath);
+      const { store } = engine.getStoreForFile(wsRoot, editor.document.uri.fsPath);
+      const backup = store.getLatestCheckpointByLabel(editor.document.uri.fsPath, 'Reject All');
+      if (!backup) {
+        void vscode.window.showInformationMessage('Sideink: No pre-reject backup checkpoint found for this document.');
+        return;
+      }
+      const minEdit = computeMinimalEditRange(editor.document.getText(), backup.content);
+      if (!minEdit) {
+        void vscode.window.showInformationMessage('Sideink: Document already matches the last pre-reject backup.');
+        return;
+      }
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(
+        editor.document.uri,
+        new vscode.Range(editor.document.positionAt(minEdit.start), editor.document.positionAt(minEdit.end)),
+        minEdit.insert,
+      );
+      const ok = await vscode.workspace.applyEdit(edit);
+      if (ok) {
+        refreshEditor(editor);
+        void vscode.window.showInformationMessage(`Sideink: Restored backup from ${backup.createdAt}.`);
+      }
+    }),
+
+    vscode.commands.registerCommand('sideink.relinkOrphanData', async (oldRelPathArg?: string, wsRootArg?: string) => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.uri.scheme !== 'file') {
+        void vscode.window.showInformationMessage('Sideink: Open the moved .md/.tex document first, then relink review data.');
+        return;
+      }
+      const absPath = editor.document.uri.fsPath;
+      const wsRoot = wsRootArg || engine.resolveWorkspaceRoot(absPath);
+      const { store } = engine.getStoreForFile(wsRoot, absPath);
+      let chosenOldRel = oldRelPathArg;
+      if (!chosenOldRel) {
+        const orphans = store.findOrphanMatchesForFile(absPath, editor.document.getText());
+        if (orphans.length === 0) {
+          void vscode.window.showInformationMessage('Sideink: No unlinked review records found in this workspace.');
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(
+          orphans.map((o) => ({
+            label: o.oldRelPath,
+            description: `${o.openComments} open comments · ${o.matchReason}`,
+            oldRel: o.oldRelPath,
+          })),
+          { placeHolder: `Relink moved review data to ${path.basename(absPath)}` },
+        );
+        if (!picked) return;
+        chosenOldRel = picked.oldRel;
+      }
+      const res = store.rekeyDocument(chosenOldRel, absPath);
+      if (res.status === 'applied') {
+        engine.invalidateCaches(wsRoot);
+        refreshEditor(editor, { refreshFigures: true, forceDisk: true });
+        void vscode.window.showInformationMessage(`Sideink: Relinked ${res.movedThreads} comment(s) from "${chosenOldRel}".`);
+      } else if (res.conflicts.length > 0) {
+        void vscode.window.showWarningMessage('Sideink: Target document already has separate review data; originals preserved.');
+      }
+    }),
+
     vscode.commands.registerCommand('sideink.applyProposal', async (absPath: string, proposalId: string) => {
       const wsRoot = engine.resolveWorkspaceRoot(absPath);
       const { store } = engine.getStoreForFile(wsRoot, absPath);
@@ -750,14 +852,22 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!prop) return;
       const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(absPath));
       const text = doc.getText();
-      const idx = prop.oldText ? text.indexOf(prop.oldText) : doc.offsetAt(new vscode.Position(Math.max(0, prop.lineHint - 1), 0));
-      if (idx === -1) {
-        void vscode.window.showWarningMessage('Sideink: Original text for AI proposal no longer matches document.');
+      const match = resolveUniqueProposalRange(text, prop.oldText, prop.lineHint);
+      if (!match.ok || match.start === undefined || match.end === undefined) {
+        void vscode.window.showWarningMessage(
+          match.reason === 'ambiguous'
+            ? `Sideink: AI proposal matches ${match.occurrences} places in document; aborted to avoid editing the wrong paragraph.`
+            : 'Sideink: Original text for AI proposal no longer matches document.',
+        );
         return;
       }
       const edit = new vscode.WorkspaceEdit();
-      edit.replace(doc.uri, new vscode.Range(doc.positionAt(idx), doc.positionAt(idx + prop.oldText.length)), prop.newText);
-      await vscode.workspace.applyEdit(edit);
+      edit.replace(doc.uri, new vscode.Range(doc.positionAt(match.start), doc.positionAt(match.end)), prop.newText);
+      const applied = await vscode.workspace.applyEdit(edit);
+      if (!applied) {
+        void vscode.window.showWarningMessage('Sideink: Failed to apply edit to editor buffer; proposal left pending.');
+        return;
+      }
       store.updateProposalStatus(absPath, proposalId, 'accepted');
       refreshEditor();
     }),
@@ -844,7 +954,44 @@ export function activate(context: vscode.ExtensionContext): void {
             hunkId,
           );
         },
+        () => void vscode.commands.executeCommand('sideink.exportDocx', snap.absPath),
       );
+    }),
+
+    vscode.commands.registerCommand('sideink.exportDocx', async (absPathArg?: string) => {
+      const editor = vscode.window.activeTextEditor;
+      const targetPath = absPathArg || editor?.document.uri.fsPath;
+      if (!targetPath) return;
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(targetPath));
+      const snap = engine.computeDocumentSnapshot(doc);
+      if (!snap) return;
+      const t = getVsCodeStrings();
+      try {
+        const res = exportMarkdownToDocx({
+          absFilePath: snap.absPath,
+          content: snap.content,
+          baselineContent: snap.baseline.baselineContent,
+          threads: snap.threads,
+          workspaceRoot: snap.workspaceRoot,
+          softWrap: vscode.workspace.getConfiguration('sideink').get<boolean>('softWrapDiff', true),
+          defaultAuthor: engine.getDefaultAuthor(),
+        });
+        const relOut = path.relative(snap.workspaceRoot, res.outputPath).replace(/\\/g, '/');
+        void vscode.window.showInformationMessage(
+          t.noticeExportedDocx(relOut, res.hunkCount, res.anchoredComments + res.fallbackComments),
+        );
+      } catch (err: unknown) {
+        void vscode.window.showErrorMessage(t.noticeExportFailed(err instanceof Error ? err.message : String(err)));
+      }
+    }),
+
+    vscode.commands.registerCommand('sideink.toggleLanguage', async () => {
+      const cfg = vscode.workspace.getConfiguration('sideink');
+      const next = resolveVsCodeLang() === 'zh' ? 'en' : 'zh';
+      const target = vscode.ConfigurationTarget.Global ?? vscode.ConfigurationTarget.Workspace;
+      await cfg.update('language', next, target);
+      refreshEditor();
+      void vscode.window.showInformationMessage(getVsCodeStrings().noticeLangSwitched);
     }),
 
     vscode.commands.registerCommand('sideink.jumpToPdf', async () => {
@@ -954,13 +1101,18 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     vscode.commands.registerCommand('sideink.quickMenu', async () => {
+      const t = getVsCodeStrings();
       const items = [
         { label: '$(comment) Add Comment on Selection (Alt+M)', cmd: 'sideink.addComment' },
         { label: '$(file-media) Box-Annotate Figure', cmd: 'sideink.annotateFigure' },
         { label: '$(open-preview) Open Read-Only Word Review View (.md)', cmd: 'sideink.openWordReviewView' },
+        { label: `$(export) ${t.quickExportDocx}`, cmd: 'sideink.exportDocx' },
+        { label: `$(globe) ${t.quickToggleLang}`, cmd: 'sideink.toggleLanguage' },
         { label: '$(pin) Set Current Document as New Baseline', cmd: 'sideink.lockBaseline' },
         { label: '$(check-all) Accept All Tracked Changes', cmd: 'sideink.acceptAllHunks' },
         { label: '$(clear-all) Reject All Tracked Changes', cmd: 'sideink.rejectAllHunks' },
+        { label: '$(history) Restore Backup Before Last Reject All', cmd: 'sideink.restorePreRejectBackup' },
+        { label: '$(link) Relink Moved Review Data', cmd: 'sideink.relinkOrphanData' },
         { label: '$(copy) Copy Open Comments for AI Agent', cmd: 'sideink.copyNotesForAi' },
         { label: '$(plug) Configure AI MCP Bridge (VS Code / Cursor / Claude Code)', cmd: 'sideink.configureMcpBridge' },
         { label: '$(arrow-swap) Migrate Legacy .md-review/ or .markreview/ to .sideink/', cmd: 'sideink.migrateLegacySidecar' },
@@ -1041,6 +1193,53 @@ export function activate(context: vscode.ExtensionContext): void {
         refreshEditor(undefined, { refreshFigures: true });
       }
     }),
+    // v0.9.1 P0: Automatically re-key comments, proposals, baselines & checkpoints on file/folder rename!
+    ...(typeof vscode.workspace.onDidRenameFiles === 'function'
+      ? [
+          vscode.workspace.onDidRenameFiles((ev) => {
+            let changed = false;
+            for (const pair of ev.files) {
+              if (pair.oldUri.scheme !== 'file' || pair.newUri.scheme !== 'file') continue;
+              const oldAbs = pair.oldUri.fsPath;
+              const newAbs = pair.newUri.fsPath;
+              const oldWs = engine.resolveWorkspaceRoot(oldAbs);
+              const newWs = engine.resolveWorkspaceRoot(newAbs);
+              if (oldWs.toLowerCase() !== newWs.toLowerCase()) continue;
+              const { store } = engine.getStoreForFile(oldWs, oldAbs);
+              if (!store.hasSidecarData() || store.isInsideSidecarPath(oldAbs) || store.isInsideSidecarPath(newAbs)) {
+                continue;
+              }
+              let isDir = false;
+              try {
+                isDir = fs.statSync(newAbs).isDirectory();
+              } catch {
+                // fallback to extension heuristic
+              }
+              const res = isDir ? store.rekeyDirectory(oldAbs, newAbs) : store.rekeyDocument(oldAbs, newAbs);
+              if (res.status === 'applied') {
+                changed = true;
+              } else if (res.conflicts.length > 0) {
+                void vscode.window.showWarningMessage(
+                  `Sideink: ${res.conflicts.length} moved file(s) already had separate review data; originals preserved.`,
+                );
+              }
+            }
+            if (changed) {
+              engine.invalidateCaches();
+              refreshEditor(undefined, { refreshFigures: true, forceDisk: true });
+            }
+          }),
+        ]
+      : []),
+    ...(typeof vscode.workspace.onDidChangeConfiguration === 'function'
+      ? [
+          vscode.workspace.onDidChangeConfiguration((ev) => {
+            if (ev.affectsConfiguration('sideink')) {
+              refreshEditor();
+            }
+          }),
+        ]
+      : []),
     { dispose: () => wordPreview.dispose() },
   );
 

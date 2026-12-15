@@ -4,6 +4,7 @@ import path from 'node:path';
 import * as vscode from 'vscode';
 import { marked } from 'marked';
 import type { DocumentReviewSnapshot } from './review-engine.js';
+import { getVsCodeStrings, resolveVsCodeLang } from './i18n.js';
 
 function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -90,13 +91,23 @@ function buildMarkedTrackHtml(snapshot: DocumentReviewSnapshot, webview: vscode.
 export class WordReviewProjectionPanel {
   private panel: vscode.WebviewPanel | null = null;
   private docUri: vscode.Uri | null = null;
+  private currentOnJumpLine: ((line: number) => void) | null = null;
+  private currentOnHunkAction: ((action: 'accept' | 'reject', hunkId: string) => void) | null = null;
+  private currentOnExportDocx: (() => void) | null = null;
 
   openOrUpdate(
     snapshot: DocumentReviewSnapshot,
     onJumpLine: (line: number) => void,
     onHunkAction: (action: 'accept' | 'reject', hunkId: string) => void,
+    onExportDocx?: () => void,
   ): void {
+    const t = getVsCodeStrings();
+    const lang = resolveVsCodeLang();
     this.docUri = vscode.Uri.file(snapshot.absPath);
+    // Always rebind callbacks to the latest active document (fixes stale A->B switch callback bug!)
+    this.currentOnJumpLine = onJumpLine;
+    this.currentOnHunkAction = onHunkAction;
+    this.currentOnExportDocx = onExportDocx || null;
     const resourceRoots = [
       vscode.Uri.file(snapshot.workspaceRoot),
       vscode.Uri.file(path.dirname(snapshot.absPath)),
@@ -105,7 +116,7 @@ export class WordReviewProjectionPanel {
     if (!this.panel) {
       this.panel = vscode.window.createWebviewPanel(
         'sideink.wordPreview',
-        `Sideink Word View: ${path.basename(snapshot.absPath)}`,
+        t.wordTitle(path.basename(snapshot.absPath)),
         vscode.ViewColumn.Beside,
         {
           enableScripts: true,
@@ -116,18 +127,27 @@ export class WordReviewProjectionPanel {
       this.panel.onDidDispose(() => {
         this.panel = null;
         this.docUri = null;
+        this.currentOnJumpLine = null;
+        this.currentOnHunkAction = null;
+        this.currentOnExportDocx = null;
       });
       this.panel.webview.onDidReceiveMessage((msg: { type: string; line?: number; hunkId?: string }) => {
         if (msg.type === 'jump' && typeof msg.line === 'number') {
-          onJumpLine(msg.line);
+          this.currentOnJumpLine?.(msg.line);
         } else if (msg.type === 'acceptHunk' && msg.hunkId) {
-          onHunkAction('accept', msg.hunkId);
+          this.currentOnHunkAction?.('accept', msg.hunkId);
         } else if (msg.type === 'rejectHunk' && msg.hunkId) {
-          onHunkAction('reject', msg.hunkId);
+          this.currentOnHunkAction?.('reject', msg.hunkId);
+        } else if (msg.type === 'exportDocx') {
+          this.currentOnExportDocx?.();
         }
       });
     } else {
-      this.panel.title = `Sideink Word View: ${path.basename(snapshot.absPath)}`;
+      this.panel.title = t.wordTitle(path.basename(snapshot.absPath));
+      this.panel.webview.options = {
+        enableScripts: true,
+        localResourceRoots: resourceRoots,
+      };
     }
 
     const nonce = crypto.randomBytes(16).toString('hex');
@@ -155,7 +175,7 @@ export class WordReviewProjectionPanel {
       .join('');
 
     this.panel.webview.html = `<!doctype html>
-<html lang="en">
+<html lang="${lang}">
 <head>
   <meta charset="utf-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${cspSource} data:; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
@@ -177,7 +197,10 @@ export class WordReviewProjectionPanel {
     .si-del { color: #dc2626; text-decoration: line-through; background: rgba(220,38,38,0.08); cursor: pointer; padding: 0 2px; border-radius: 2px; }
     .si-ins { color: #1d4ed8; text-decoration: underline; text-decoration-thickness: 1.5px; background: rgba(29,78,216,0.08); cursor: pointer; padding: 0 2px; border-radius: 2px; }
     .margin-pane { border-left: 1px solid var(--vscode-panel-border); overflow: auto; padding: 14px; font-family: var(--vscode-font-family, system-ui); background: var(--vscode-sideBar-background); }
-    .margin-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.72; margin-bottom: 10px; }
+    .margin-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 10px; }
+    .margin-title { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.75; }
+    .lang-btn { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 5px; border: 1px solid var(--vscode-panel-border); background: var(--vscode-editor-background); color: var(--vscode-editor-foreground); cursor: pointer; }
+    .lang-btn:hover { border-color: var(--vscode-focusBorder, #2563eb); }
     .card { border: 1px solid var(--vscode-panel-border); border-left: 3px solid #d97706; border-radius: 7px; padding: 9px 10px; margin-bottom: 10px; cursor: pointer; background: var(--vscode-editor-background); font-size: 12.2px; }
     .card.is-ai { border-left-color: #0891b2; }
     .card.is-resolved { opacity: 0.58; }
@@ -197,11 +220,15 @@ export class WordReviewProjectionPanel {
     <div class="sheet">${paperHtml}</div>
   </div>
   <aside class="margin-pane">
-    <div class="margin-title">Margin Comments (${snapshot.threads.length}) · Changes (${snapshot.hunks.length})</div>
-    ${cardsHtml || '<div class="empty">No comments yet. Select text in VS Code and press Alt+M to add a comment.</div>'}
+    <div class="margin-head">
+      <div class="margin-title">${escapeHtml(t.wordMarginHead(snapshot.threads.length, snapshot.hunks.length))}</div>
+      <button type="button" class="lang-btn" id="si-export-btn" title="${escapeHtml(t.wordExportTip)}">${escapeHtml(t.wordExportBtn)}</button>
+    </div>
+    ${cardsHtml || `<div class="empty">${escapeHtml(t.wordEmpty)}</div>`}
   </aside>
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
+    document.getElementById('si-export-btn')?.addEventListener('click', () => vscode.postMessage({ type: 'exportDocx' }));
     document.querySelectorAll('.card[data-line]').forEach((el) => {
       el.addEventListener('click', () => vscode.postMessage({ type: 'jump', line: Number(el.dataset.line) || 1 }));
     });

@@ -12,6 +12,10 @@ import type {
   DocumentFormat,
   EditProposalV2,
   ImageHashCacheEntry,
+  OrphanDocInfo,
+  ProposalMatchResult,
+  RekeyConflict,
+  RekeyResult,
   ResolvedReviewRoot,
   ReviewThreadV2,
   SidecarDirName,
@@ -19,6 +23,7 @@ import type {
   ThreadAnchorV2,
   ThreadReplyV2,
   ThreadStatus,
+  WorkspaceDocSummary,
 } from './types.js';
 
 const ULID_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -74,6 +79,75 @@ export function detectDocumentFormat(filePath: string): DocumentFormat {
 /**
  * Cross-platform normalized POSIX relative path (Unicode NFC, forward slashes, no leading `./`).
  */
+export function isSyncConflictFileName(name: string): boolean {
+  return /conflicted copy|sync-conflict|\(\d+\)\.json$|\.tmp\./i.test(name);
+}
+
+/**
+ * Shared safe proposal target resolver (fixes ambiguous duplicate-text matching across VS Code & Obsidian!).
+ * - 0 matches -> not_found
+ * - 1 match -> exact range
+ * - >1 matches -> accepts ONLY if a single match sits uniquely closest within ±2 lines of `lineHint`; otherwise rejects as ambiguous!
+ */
+export function resolveUniqueProposalRange(content: string, oldText: string, lineHint?: number): ProposalMatchResult {
+  if (!oldText) {
+    return { ok: true, start: 0, end: 0, occurrences: 1 };
+  }
+  const hits: { start: number; end: number; line: number }[] = [];
+  let from = 0;
+  while (from <= content.length - oldText.length) {
+    const idx = content.indexOf(oldText, from);
+    if (idx === -1) break;
+    const line = content.slice(0, idx).split('\n').length;
+    hits.push({ start: idx, end: idx + oldText.length, line });
+    from = idx + Math.max(1, oldText.length);
+  }
+  if (hits.length === 0) {
+    return { ok: false, reason: 'not_found', occurrences: 0 };
+  }
+  if (hits.length === 1) {
+    return { ok: true, start: hits[0].start, end: hits[0].end, occurrences: 1 };
+  }
+  if (lineHint && lineHint > 0) {
+    const sorted = [...hits].sort((a, b) => Math.abs(a.line - lineHint) - Math.abs(b.line - lineHint));
+    const bestDist = Math.abs(sorted[0].line - lineHint);
+    const secondDist = Math.abs(sorted[1].line - lineHint);
+    if (bestDist <= 2 && bestDist < secondDist) {
+      return { ok: true, start: sorted[0].start, end: sorted[0].end, occurrences: hits.length };
+    }
+  }
+  return { ok: false, reason: 'ambiguous', occurrences: hits.length };
+}
+
+function renamePathTwoStepSafe(oldPath: string, newPath: string): void {
+  if (oldPath === newPath) return;
+  fs.mkdirSync(path.dirname(newPath), { recursive: true });
+  const sameCaseInsensitive = oldPath.toLowerCase() === newPath.toLowerCase();
+  const moveWithRetry = (src: string, dst: string) => {
+    const delays = [15, 40, 80];
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        fs.renameSync(src, dst);
+        return;
+      } catch (err: unknown) {
+        lastErr = err;
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (!code || !['EPERM', 'EBUSY', 'EACCES'].includes(code) || attempt === delays.length) break;
+        sleepSync(delays[attempt]);
+      }
+    }
+    throw lastErr;
+  };
+  if (sameCaseInsensitive) {
+    const tmp = `${oldPath}.rekey-tmp-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
+    moveWithRetry(oldPath, tmp);
+    moveWithRetry(tmp, newPath);
+  } else {
+    moveWithRetry(oldPath, newPath);
+  }
+}
+
 export function normalizeRelPath(workspaceRoot: string, absFilePath: string): string {
   const rel = path.relative(path.resolve(workspaceRoot), path.resolve(absFilePath));
   return rel.replace(/\\/g, '/').replace(/^\.\//, '').normalize('NFC');
@@ -483,7 +557,7 @@ export class SideinkProtocolStore {
     const all: ReviewThreadV2[] = [];
     const corruptFiles: string[] = [];
     for (const name of fs.readdirSync(this.threadsDir)) {
-      if (!name.endsWith('.json')) continue;
+      if (!name.endsWith('.json') || isSyncConflictFileName(name)) continue;
       try {
         const raw = fs.readFileSync(path.join(this.threadsDir, name), 'utf8');
         const parsed = JSON.parse(raw) as ReviewThreadV2;
@@ -702,7 +776,7 @@ export class SideinkProtocolStore {
     }
     const proposals: EditProposalV2[] = [];
     for (const name of fs.readdirSync(this.proposalsDir)) {
-      if (!name.endsWith('.json')) continue;
+      if (!name.endsWith('.json') || isSyncConflictFileName(name)) continue;
       if (prefixFilter && !name.startsWith(prefixFilter)) continue;
       try {
         const p = JSON.parse(fs.readFileSync(path.join(this.proposalsDir, name), 'utf8')) as EditProposalV2;
@@ -840,23 +914,79 @@ export class SideinkProtocolStore {
     return pruned;
   }
 
+  private loadBaselineRaw(docKey: string): DocumentBaselineV2 | null {
+    const fp = this.baselineFilePath(docKey);
+    if (!fs.existsSync(fp)) return null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8')) as DocumentBaselineV2;
+      if (parsed && parsed.schemaVersion === 2 && typeof parsed.baselineContent === 'string') {
+        return {
+          ...parsed,
+          checkpoints: this.readCheckpointIndex(docKey),
+        };
+      }
+    } catch {
+      // ignore corrupt baseline
+    }
+    return null;
+  }
+
+  /**
+   * Pure read-only baseline lookup: NEVER creates `.sideink/` or `_sideink/` directories on disk!
+   */
+  readBaseline(absFilePath: string): DocumentBaselineV2 | null {
+    if (!fs.existsSync(this.baselinesDir)) return null;
+    const { docKey } = this.getDocIdentity(absFilePath);
+    return this.loadBaselineRaw(docKey);
+  }
+
+  hasSidecarData(): boolean {
+    return fs.existsSync(this.storeRoot);
+  }
+
+  isInsideSidecarPath(absOrRelPath: string): boolean {
+    const rel = path.isAbsolute(absOrRelPath)
+      ? normalizeRelPath(this.workspaceRoot, absOrRelPath)
+      : absOrRelPath.replace(/\\/g, '/').replace(/^\.\//, '').normalize('NFC');
+    const segs = rel.split('/');
+    return segs.some((s) => s === '.sideink' || s === '_sideink' || s === '.markreview' || s === '_markreview' || s === '.md-review');
+  }
+
+  countSyncConflictFiles(): number {
+    let count = 0;
+    for (const dir of [this.threadsDir, this.proposalsDir]) {
+      if (!fs.existsSync(dir)) continue;
+      try {
+        for (const name of fs.readdirSync(dir)) {
+          if (isSyncConflictFileName(name)) count++;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return count;
+  }
+
+  getLatestCheckpointByLabel(absFilePath: string, labelPattern: string | RegExp): CheckpointRecord | null {
+    const { docKey } = this.getDocIdentity(absFilePath);
+    const metas = this.readCheckpointIndex(docKey);
+    for (let i = metas.length - 1; i >= 0; i--) {
+      const m = metas[i];
+      const matched = typeof labelPattern === 'string'
+        ? m.label.toLowerCase().includes(labelPattern.toLowerCase())
+        : labelPattern.test(m.label);
+      if (!matched) continue;
+      const content = this.readCheckpointContent(absFilePath, m.sha256);
+      if (content !== null) return { ...m, content };
+    }
+    return null;
+  }
+
   loadOrInitBaseline(absFilePath: string, currentContent: string, label = 'Initial Baseline'): DocumentBaselineV2 {
     const { docRelPath, docKey, format } = this.getDocIdentity(absFilePath);
     this.ensureInitialized(format);
-    const fp = this.baselineFilePath(docKey);
-    if (fs.existsSync(fp)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(fp, 'utf8')) as DocumentBaselineV2;
-        if (parsed && parsed.schemaVersion === 2 && typeof parsed.baselineContent === 'string') {
-          return {
-            ...parsed,
-            checkpoints: this.readCheckpointIndex(docKey),
-          };
-        }
-      } catch {
-        // reinitialize cleanly below
-      }
-    }
+    const existing = this.loadBaselineRaw(docKey);
+    if (existing) return existing;
 
     const now = new Date().toISOString();
     const { sha256, compressedBytes } = this.writeCheckpointBlob(docKey, currentContent);
@@ -870,6 +1000,16 @@ export class SideinkProtocolStore {
     };
     const checkpoints = this.pruneAndSaveCheckpointIndex(docKey, [initialMeta]);
 
+    let fileSize: number | undefined;
+    let fileMtimeMs: number | undefined;
+    try {
+      const st = fs.statSync(absFilePath);
+      fileSize = st.size;
+      fileMtimeMs = st.mtimeMs;
+    } catch {
+      // file may not exist on disk yet
+    }
+
     const data: DocumentBaselineV2 = {
       schemaVersion: 2,
       docRelPath,
@@ -878,10 +1018,13 @@ export class SideinkProtocolStore {
       baselineSha256: sha256,
       updatedAt: now,
       label,
+      lastKnownSha256: sha256,
+      ...(fileSize !== undefined ? { lastKnownSize: fileSize } : {}),
+      ...(fileMtimeMs !== undefined ? { lastKnownMtimeMs: fileMtimeMs } : {}),
       checkpoints: [],
     };
     // Keep baseline JSON strictly constant size (1x current baseline only; checkpoints live in index.json + .txt.gz!)
-    writeJsonAtomic(fp, data);
+    writeJsonAtomic(this.baselineFilePath(docKey), data);
     return { ...data, checkpoints };
   }
 
@@ -908,6 +1051,15 @@ export class SideinkProtocolStore {
                 compressedBytes,
               },
             ]);
+      let fileSize: number | undefined;
+      let fileMtimeMs: number | undefined;
+      try {
+        const st = fs.statSync(absFilePath);
+        fileSize = st.size;
+        fileMtimeMs = st.mtimeMs;
+      } catch {
+        // ignore
+      }
       const data: DocumentBaselineV2 = {
         schemaVersion: 2,
         docRelPath,
@@ -916,6 +1068,9 @@ export class SideinkProtocolStore {
         baselineSha256: sha256,
         updatedAt: now,
         label,
+        lastKnownSha256: sha256,
+        ...(fileSize !== undefined ? { lastKnownSize: fileSize } : {}),
+        ...(fileMtimeMs !== undefined ? { lastKnownMtimeMs: fileMtimeMs } : {}),
         checkpoints: [],
       };
       writeJsonAtomic(this.baselineFilePath(docKey), data);
@@ -1062,6 +1217,422 @@ export class SideinkProtocolStore {
     const outAbs = path.join(this.annotatedDir, `${safeId}.png`);
     writeBufferAtomic(outAbs, buf);
     return normalizeRelPath(this.workspaceRoot, outAbs);
+  }
+
+  // ==================== Zero-Scan Workspace Overview & Orphan Relink (v0.9.1) ====================
+
+  /**
+   * Reads ONLY sidecar metadata (`threads/`, `proposals/`, `local/baselines/`) — NEVER scans vault/workspace `.md`/`.tex` files!
+   */
+  listWorkspaceSummaries(options?: { forceDisk?: boolean }): WorkspaceDocSummary[] {
+    if (!fs.existsSync(this.storeRoot)) return [];
+    const byKey = new Map<string, WorkspaceDocSummary>();
+
+    const ensureEntry = (docKey: string, docRelPath: string, activityAt: string): WorkspaceDocSummary => {
+      let cur = byKey.get(docKey);
+      if (!cur) {
+        const absPath = path.resolve(this.workspaceRoot, docRelPath);
+        const existsOnDisk = fs.existsSync(absPath);
+        cur = {
+          docKey,
+          docRelPath,
+          absPath,
+          format: detectDocumentFormat(docRelPath),
+          openComments: 0,
+          resolvedComments: 0,
+          pendingProposals: 0,
+          hasBaseline: false,
+          existsOnDisk,
+          possiblyChanged: false,
+          latestActivityAt: activityAt,
+        };
+        byKey.set(docKey, cur);
+      } else if (activityAt && activityAt > cur.latestActivityAt) {
+        cur.latestActivityAt = activityAt;
+      }
+      return cur;
+    };
+
+    for (const thr of this.listThreads(undefined, options)) {
+      const e = ensureEntry(thr.docKey, thr.docRelPath, thr.updatedAt || thr.createdAt);
+      if (thr.status === 'open') e.openComments++;
+      else if (thr.status === 'resolved') e.resolvedComments++;
+    }
+
+    for (const prop of this.listProposals(undefined, 'pending')) {
+      const e = ensureEntry(prop.docKey, prop.docRelPath, prop.updatedAt || prop.createdAt);
+      e.pendingProposals++;
+    }
+
+    if (fs.existsSync(this.baselinesDir)) {
+      for (const name of fs.readdirSync(this.baselinesDir)) {
+        if (!name.endsWith('.base.json') || isSyncConflictFileName(name)) continue;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(path.join(this.baselinesDir, name), 'utf8')) as DocumentBaselineV2;
+          if (!parsed || parsed.schemaVersion !== 2 || !parsed.docKey || !parsed.docRelPath) continue;
+          const e = ensureEntry(parsed.docKey, parsed.docRelPath, parsed.updatedAt || '');
+          e.hasBaseline = true;
+          e.baselineSha256 = parsed.baselineSha256;
+          if (e.existsOnDisk) {
+            try {
+              const st = fs.statSync(e.absPath);
+              if (
+                (parsed.lastKnownSize !== undefined && st.size !== parsed.lastKnownSize) ||
+                (parsed.lastKnownMtimeMs !== undefined && Math.abs(st.mtimeMs - parsed.lastKnownMtimeMs) > 500)
+              ) {
+                e.possiblyChanged = true;
+              }
+            } catch {
+              // ignore stat error
+            }
+          }
+        } catch {
+          // ignore corrupt baseline
+        }
+      }
+    }
+
+    return Array.from(byKey.values()).sort((a, b) => {
+      const scoreA = (a.openComments > 0 || a.pendingProposals > 0 ? 2 : 0) + (a.possiblyChanged ? 1 : 0);
+      const scoreB = (b.openComments > 0 || b.pendingProposals > 0 ? 2 : 0) + (b.possiblyChanged ? 1 : 0);
+      if (scoreA !== scoreB) return scoreB - scoreA;
+      return b.latestActivityAt.localeCompare(a.latestActivityAt);
+    });
+  }
+
+  /**
+   * Checks ONLY orphaned sidecar entries (`existsOnDisk === false`) against a newly opened untracked file for external `git mv` recovery.
+   */
+  findOrphanMatchesForFile(absFilePath: string, currentContent?: string): OrphanDocInfo[] {
+    if (!fs.existsSync(this.storeRoot)) return [];
+    const { docRelPath } = this.getDocIdentity(absFilePath);
+    const contentSha = currentContent !== undefined ? sha256Text(currentContent) : null;
+    const orphans = this.listWorkspaceSummaries().filter((s) => !s.existsOnDisk && (s.openComments > 0 || s.hasBaseline));
+    const out: OrphanDocInfo[] = [];
+    for (const o of orphans) {
+      let matchReason: OrphanDocInfo['matchReason'] = 'orphan';
+      if (o.docRelPath.toLowerCase() === docRelPath.toLowerCase()) {
+        matchReason = 'case-only-path';
+      } else if (contentSha && o.baselineSha256 === contentSha) {
+        matchReason = 'content-hash';
+      }
+      if (matchReason !== 'orphan' || o.openComments > 0) {
+        out.push({
+          oldDocKey: o.docKey,
+          oldRelPath: o.docRelPath,
+          openComments: o.openComments,
+          hasBaseline: o.hasBaseline,
+          matchReason,
+        });
+      }
+    }
+    const rank = { 'case-only-path': 0, 'content-hash': 1, orphan: 2 } as const;
+    out.sort((a, b) => rank[a.matchReason] - rank[b.matchReason]);
+    return out;
+  }
+
+  // ==================== Atomic, Idempotent, Crash-Recoverable Rekey (v0.9.1 P0) ====================
+
+  private rekeyJournalPath(): string {
+    return path.join(this.localDir, 'rekey-journal.json');
+  }
+
+  private mergeCheckpointDirs(oldKey: string, newKey: string): void {
+    const oldDir = this.checkpointDocDir(oldKey);
+    const newDir = this.checkpointDocDir(newKey);
+    if (!fs.existsSync(oldDir)) return;
+    if (oldDir === newDir) return;
+    if (!fs.existsSync(newDir) || oldDir.toLowerCase() === newDir.toLowerCase()) {
+      renamePathTwoStepSafe(oldDir, newDir);
+      return;
+    }
+    const oldMetas = this.readCheckpointIndex(oldKey);
+    const newMetas = this.readCheckpointIndex(newKey);
+    for (const name of fs.readdirSync(oldDir)) {
+      if (!name.endsWith('.txt.gz')) continue;
+      const src = path.join(oldDir, name);
+      const dst = path.join(newDir, name);
+      if (!fs.existsSync(dst)) {
+        fs.copyFileSync(src, dst);
+      }
+    }
+    const mergedMap = new Map<string, CheckpointMeta>();
+    for (const m of [...oldMetas, ...newMetas]) {
+      mergedMap.set(`${m.sha256}:${m.createdAt}`, m);
+    }
+    const merged = Array.from(mergedMap.values()).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    this.pruneAndSaveCheckpointIndex(newKey, merged);
+    try {
+      fs.rmSync(oldDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+
+  private executeSingleDocRekeyUnlocked(oldRelRaw: string, newRelRaw: string): RekeyResult {
+    const oldRel = oldRelRaw.replace(/\\/g, '/').replace(/^\.\//, '').normalize('NFC');
+    const newRel = newRelRaw.replace(/\\/g, '/').replace(/^\.\//, '').normalize('NFC');
+    if (!oldRel || !newRel || oldRel === newRel) {
+      return { status: 'noop', movedDocs: 0, movedThreads: 0, movedProposals: 0, movedBaselines: 0, conflicts: [] };
+    }
+    if (this.isInsideSidecarPath(oldRel) || this.isInsideSidecarPath(newRel)) {
+      return { status: 'noop', movedDocs: 0, movedThreads: 0, movedProposals: 0, movedBaselines: 0, conflicts: [] };
+    }
+    if (!fs.existsSync(this.storeRoot)) {
+      return { status: 'noop', movedDocs: 0, movedThreads: 0, movedProposals: 0, movedBaselines: 0, conflicts: [] };
+    }
+
+    const oldKey = makeDocKey(oldRel);
+    const newKey = makeDocKey(newRel);
+    const sameCaseInsensitiveKey = oldKey.toLowerCase() === newKey.toLowerCase();
+
+    const oldBaselineFp = this.baselineFilePath(oldKey);
+    const newBaselineFp = this.baselineFilePath(newKey);
+    const hasOldBaseline = fs.existsSync(oldBaselineFp);
+    const hasOldCheckpoints = fs.existsSync(this.checkpointDocDir(oldKey));
+
+    const matchingThreadFiles: string[] = [];
+    if (fs.existsSync(this.threadsDir)) {
+      const prefix = `${oldKey}__`;
+      for (const name of fs.readdirSync(this.threadsDir)) {
+        if (name.endsWith('.json') && !isSyncConflictFileName(name) && name.startsWith(prefix)) {
+          matchingThreadFiles.push(name);
+        }
+      }
+    }
+
+    const matchingProposalFiles: string[] = [];
+    if (fs.existsSync(this.proposalsDir)) {
+      const prefix = `${oldKey}__`;
+      for (const name of fs.readdirSync(this.proposalsDir)) {
+        if (name.endsWith('.json') && !isSyncConflictFileName(name) && name.startsWith(prefix)) {
+          matchingProposalFiles.push(name);
+        }
+      }
+    }
+
+    if (!hasOldBaseline && !hasOldCheckpoints && matchingThreadFiles.length === 0 && matchingProposalFiles.length === 0) {
+      return { status: 'noop', movedDocs: 0, movedThreads: 0, movedProposals: 0, movedBaselines: 0, conflicts: [] };
+    }
+
+    if (!sameCaseInsensitiveKey) {
+      const targetHasBaseline = fs.existsSync(newBaselineFp);
+      const targetHasThreads =
+        fs.existsSync(this.threadsDir) &&
+        fs.readdirSync(this.threadsDir).some((n) => n.endsWith('.json') && !isSyncConflictFileName(n) && n.startsWith(`${newKey}__`));
+      if (targetHasBaseline || targetHasThreads) {
+        let sameSha = false;
+        if (hasOldBaseline && targetHasBaseline && !targetHasThreads) {
+          const oldBl = this.loadBaselineRaw(oldKey);
+          const newBl = this.loadBaselineRaw(newKey);
+          if (oldBl && newBl && oldBl.baselineSha256 === newBl.baselineSha256) sameSha = true;
+        }
+        if (!sameSha) {
+          return {
+            status: 'conflict',
+            movedDocs: 0,
+            movedThreads: 0,
+            movedProposals: 0,
+            movedBaselines: 0,
+            conflicts: [
+              {
+                oldRelPath: oldRel,
+                newRelPath: newRel,
+                oldKey,
+                newKey,
+                reason: 'Target document already has separate Sideink review data; original data preserved.',
+              },
+            ],
+          };
+        }
+      }
+    }
+
+    const journalFp = this.rekeyJournalPath();
+    writeJsonAtomic(journalFp, { oldRel, newRel, oldKey, newKey, startedAt: new Date().toISOString() });
+
+    let movedThreads = 0;
+    let movedProposals = 0;
+    let movedBaselines = 0;
+
+    if (hasOldCheckpoints) {
+      this.mergeCheckpointDirs(oldKey, newKey);
+    }
+
+    if (hasOldBaseline) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(oldBaselineFp, 'utf8')) as DocumentBaselineV2;
+        const updated: DocumentBaselineV2 = { ...parsed, docRelPath: newRel, docKey: newKey, checkpoints: [] };
+        if (sameCaseInsensitiveKey && oldBaselineFp !== newBaselineFp) {
+          renamePathTwoStepSafe(oldBaselineFp, newBaselineFp);
+          writeJsonAtomic(newBaselineFp, updated);
+        } else {
+          writeJsonAtomic(newBaselineFp, updated);
+          if (oldBaselineFp !== newBaselineFp && fs.existsSync(oldBaselineFp)) {
+            fs.unlinkSync(oldBaselineFp);
+          }
+        }
+        movedBaselines = 1;
+      } catch {
+        // leave untouched
+      }
+    }
+
+    const newFormat = detectDocumentFormat(newRel);
+    for (const oldName of matchingThreadFiles) {
+      const oldFp = path.join(this.threadsDir, oldName);
+      if (!fs.existsSync(oldFp)) continue;
+      try {
+        const thr = JSON.parse(fs.readFileSync(oldFp, 'utf8')) as ReviewThreadV2;
+        const nextThr: ReviewThreadV2 = {
+          ...thr,
+          docRelPath: newRel,
+          docKey: newKey,
+          format: newFormat,
+          rev: (thr.rev || 1) + 1,
+        };
+        const newFp = this.threadFilePath(newKey, thr.id);
+        if (sameCaseInsensitiveKey && oldFp !== newFp) {
+          renamePathTwoStepSafe(oldFp, newFp);
+          writeJsonAtomic(newFp, nextThr);
+        } else {
+          writeJsonAtomic(newFp, nextThr);
+          if (oldFp !== newFp && fs.existsSync(oldFp)) {
+            fs.unlinkSync(oldFp);
+          }
+        }
+        movedThreads++;
+      } catch {
+        // skip corrupt thread
+      }
+    }
+
+    for (const oldName of matchingProposalFiles) {
+      const oldFp = path.join(this.proposalsDir, oldName);
+      if (!fs.existsSync(oldFp)) continue;
+      try {
+        const prop = JSON.parse(fs.readFileSync(oldFp, 'utf8')) as EditProposalV2;
+        const nextProp: EditProposalV2 = {
+          ...prop,
+          docRelPath: newRel,
+          docKey: newKey,
+          rev: (prop.rev || 1) + 1,
+        };
+        const newFp = this.proposalFilePath(newKey, prop.id);
+        if (sameCaseInsensitiveKey && oldFp !== newFp) {
+          renamePathTwoStepSafe(oldFp, newFp);
+          writeJsonAtomic(newFp, nextProp);
+        } else {
+          writeJsonAtomic(newFp, nextProp);
+          if (oldFp !== newFp && fs.existsSync(oldFp)) {
+            fs.unlinkSync(oldFp);
+          }
+        }
+        movedProposals++;
+      } catch {
+        // skip corrupt proposal
+      }
+    }
+
+    try {
+      if (fs.existsSync(journalFp)) fs.unlinkSync(journalFp);
+    } catch {
+      // ignore
+    }
+    this.threadCache = null;
+
+    return {
+      status: 'applied',
+      movedDocs: 1,
+      movedThreads,
+      movedProposals,
+      movedBaselines,
+      conflicts: [],
+    };
+  }
+
+  rekeyDocument(oldAbsOrRelPath: string, newAbsOrRelPath: string): RekeyResult {
+    if (!fs.existsSync(this.storeRoot)) {
+      return { status: 'noop', movedDocs: 0, movedThreads: 0, movedProposals: 0, movedBaselines: 0, conflicts: [] };
+    }
+    const oldRel = path.isAbsolute(oldAbsOrRelPath)
+      ? normalizeRelPath(this.workspaceRoot, this.assertInsideWorkspace(oldAbsOrRelPath))
+      : oldAbsOrRelPath.replace(/\\/g, '/').replace(/^\.\//, '').normalize('NFC');
+    const newRel = path.isAbsolute(newAbsOrRelPath)
+      ? normalizeRelPath(this.workspaceRoot, this.assertInsideWorkspace(newAbsOrRelPath))
+      : newAbsOrRelPath.replace(/\\/g, '/').replace(/^\.\//, '').normalize('NFC');
+    const lockPath = path.join(this.locksDir, 'rekey.lock');
+    return withShortDirLock(lockPath, () => this.executeSingleDocRekeyUnlocked(oldRel, newRel));
+  }
+
+  rekeyDirectory(oldDirAbsOrRel: string, newDirAbsOrRel: string): RekeyResult {
+    if (!fs.existsSync(this.storeRoot)) {
+      return { status: 'noop', movedDocs: 0, movedThreads: 0, movedProposals: 0, movedBaselines: 0, conflicts: [] };
+    }
+    const normDir = (p: string) => {
+      const r = path.isAbsolute(p)
+        ? normalizeRelPath(this.workspaceRoot, this.assertInsideWorkspace(p))
+        : p.replace(/\\/g, '/').replace(/^\.\//, '').normalize('NFC');
+      return r.replace(/\/+$/, '');
+    };
+    const oldDir = normDir(oldDirAbsOrRel);
+    const newDir = normDir(newDirAbsOrRel);
+    if (!oldDir || !newDir || oldDir === newDir || this.isInsideSidecarPath(oldDir) || this.isInsideSidecarPath(newDir)) {
+      return { status: 'noop', movedDocs: 0, movedThreads: 0, movedProposals: 0, movedBaselines: 0, conflicts: [] };
+    }
+
+    const oldDirLower = oldDir.toLowerCase();
+    const lockPath = path.join(this.locksDir, 'rekey.lock');
+    return withShortDirLock(lockPath, () => {
+      const summaries = this.listWorkspaceSummaries({ forceDisk: true });
+      const affected = summaries.filter((s) => {
+        const lower = s.docRelPath.toLowerCase();
+        return lower === oldDirLower || lower.startsWith(`${oldDirLower}/`);
+      });
+      if (affected.length === 0) {
+        return { status: 'noop', movedDocs: 0, movedThreads: 0, movedProposals: 0, movedBaselines: 0, conflicts: [] };
+      }
+
+      let movedDocs = 0;
+      let movedThreads = 0;
+      let movedProposals = 0;
+      let movedBaselines = 0;
+      const conflicts: RekeyConflict[] = [];
+
+      for (const item of affected) {
+        const suffix = item.docRelPath.slice(oldDir.length);
+        const targetRel = `${newDir}${suffix}`;
+        const res = this.executeSingleDocRekeyUnlocked(item.docRelPath, targetRel);
+        movedDocs += res.movedDocs;
+        movedThreads += res.movedThreads;
+        movedProposals += res.movedProposals;
+        movedBaselines += res.movedBaselines;
+        conflicts.push(...res.conflicts);
+      }
+
+      const status: RekeyResult['status'] =
+        conflicts.length > 0 && movedDocs === 0 ? 'conflict' : movedDocs > 0 ? 'applied' : 'noop';
+      return { status, movedDocs, movedThreads, movedProposals, movedBaselines, conflicts };
+    });
+  }
+
+  recoverPendingRekey(): RekeyResult | null {
+    const journalFp = this.rekeyJournalPath();
+    if (!fs.existsSync(journalFp)) return null;
+    try {
+      const j = JSON.parse(fs.readFileSync(journalFp, 'utf8')) as { oldRel?: string; newRel?: string };
+      if (j.oldRel && j.newRel) {
+        return this.rekeyDocument(j.oldRel, j.newRel);
+      }
+      fs.unlinkSync(journalFp);
+    } catch {
+      try {
+        fs.unlinkSync(journalFp);
+      } catch {
+        // ignore
+      }
+    }
+    return null;
   }
 
   // ==================== Idempotent Lossless Migration from `.md-review/` AND `.markreview/` / `_markreview/` ====================
