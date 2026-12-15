@@ -25,9 +25,10 @@ for (const entry of fs.readdirSync(coreSrc)) {
 }
 
 // 2. Copy obsidian sources into src/ and rewrite ../../core/src/ imports -> ./core/
+// Skip local obsidian-types.d.ts because standalone mirror uses official `obsidian` + `@codemirror/*` typings!
 const obsSrc = path.join(obsRoot, 'src');
 for (const entry of fs.readdirSync(obsSrc)) {
-  if (!entry.endsWith('.ts')) continue;
+  if (!entry.endsWith('.ts') || entry === 'obsidian-types.d.ts') continue;
   const raw = fs.readFileSync(path.join(obsSrc, entry), 'utf8');
   const rewritten = raw.replace(/\.\.\/\.\.\/core\/src\//g, './core/');
   fs.writeFileSync(path.join(outDir, 'src', entry), rewritten, 'utf8');
@@ -54,9 +55,12 @@ const standalonePkg = {
     build: 'node build.mjs',
   },
   devDependencies: {
+    '@codemirror/state': '^6.5.2',
+    '@codemirror/view': '^6.44.2',
     '@types/node': '^22.0.0',
     diff: '^7.0.0',
     esbuild: '^0.25.0',
+    obsidian: 'latest',
     typescript: '^5.8.0',
   },
 };
@@ -65,8 +69,8 @@ fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify(standalonePkg
 const standaloneTsconfig = {
   compilerOptions: {
     target: 'ES2022',
-    module: 'NodeNext',
-    moduleResolution: 'NodeNext',
+    module: 'ESNext',
+    moduleResolution: 'Bundler',
     lib: ['ES2022', 'DOM'],
     types: ['node'],
     strict: true,

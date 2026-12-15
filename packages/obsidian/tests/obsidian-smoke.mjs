@@ -12,11 +12,11 @@ const mainJs = path.join(distDir, 'main.js');
 const manifest = JSON.parse(fs.readFileSync(path.join(distDir, 'manifest.json'), 'utf8'));
 const versions = JSON.parse(fs.readFileSync(path.join(distDir, 'versions.json'), 'utf8'));
 
-// 1. Verify Obsidian v0.9.1 store compliance: pure ID, versions.json, zero innerHTML, zero node:*, <= 100 KiB, zero bundled CM6
+// 1. Verify Obsidian v0.9.2 store compliance: pure ID, versions.json, zero innerHTML, zero node:*, <= 200 KiB, zero bundled CM6
 assert.equal(manifest.id, 'sideink');
-assert.equal(manifest.version, '0.9.1');
+assert.equal(manifest.version, '0.9.2');
 assert.equal(manifest.isDesktopOnly, true);
-assert.equal(versions['0.9.1'], '1.5.0');
+assert.equal(versions['0.9.2'], '1.5.0');
 assert.equal(manifest.description.includes('<->'), false, 'Clean prose description required');
 const code = fs.readFileSync(mainJs, 'utf8');
 const bytes = Buffer.byteLength(code, 'utf8');
@@ -67,10 +67,11 @@ try {
   class MarkdownRenderer { static async render() {} }
   const Platform = { isDesktopApp: true, isMobileApp: false, isWin: true, isMacOS: false, isLinux: false };
   const debounce = (fn) => fn;
+  const getLanguage = () => 'en';
 
   const mockObsidian = {
     Component, Plugin, ItemView, Modal, PluginSettingTab, Notice, Setting, MarkdownView, MarkdownRenderer,
-    TAbstractFile, TFile, TFolder, FileSystemAdapter, Platform, debounce,
+    TAbstractFile, TFile, TFolder, FileSystemAdapter, Platform, debounce, getLanguage,
   };
   const origLoad = Module._load;
   Module._load = function (request, parent, isMain) {
@@ -103,7 +104,8 @@ try {
   const require = Module.createRequire(import.meta.url);
   const PluginClass = require(mainJs).default;
   const plugin = new PluginClass(mockApp, manifest);
-  await plugin.onload();
+  plugin.onload();
+  await plugin.initPromise;
 
   assert.ok(views.has('sideink-stream-view') && views.has('sideink-read-leaf-view'));
   assert.ok(commands.has('add-comment-selection') && commands.has('lock-baseline') && commands.has('open-word-review-view'));
@@ -162,7 +164,7 @@ try {
   const expectedDocx = path.join(path.dirname(noteAbs), 'paper-v2.reviewed.docx');
   assert.ok(fs.existsSync(expectedDocx), 'Obsidian exportActiveToDocx must create native .reviewed.docx');
 
-  console.log(`[PASS] Sideink Obsidian v0.9.1 smoke test (main.js ${(bytes / 1024).toFixed(1)} KiB, 0 innerHTML, lazy _sideink/ + rename rekey + external CM6 + zh/en + native .docx)`);
+  console.log(`[PASS] Sideink Obsidian v0.9.2 smoke test (main.js ${(bytes / 1024).toFixed(1)} KiB, 0 innerHTML, lazy _sideink/ + rename rekey + external CM6 + zh/en + native .docx)`);
 } finally {
   fs.rmSync(tmpVault, { recursive: true, force: true });
 }

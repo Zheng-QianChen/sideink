@@ -51,7 +51,12 @@ declare module 'obsidian' {
     scrollIntoView(range: { from: EditorPosition; to: EditorPosition }, center?: boolean): void;
   }
 
-  export class MarkdownView {
+  export interface MarkdownFileInfo {
+    file: TFile | null;
+    editor?: Editor;
+  }
+
+  export class MarkdownView implements MarkdownFileInfo {
     file: TFile | null;
     editor: Editor;
     contentEl?: HTMLElement;
@@ -80,7 +85,9 @@ declare module 'obsidian' {
     on(name: string, cb: (...args: unknown[]) => void): EventRef;
   }
 
-  export interface EventRef {}
+  export interface EventRef {
+    readonly _sideinkOpaque?: symbol;
+  }
 
   export class Component {
     onload(): void;
@@ -180,7 +187,9 @@ declare module 'obsidian' {
     display(): void;
   }
 
-  export const editorInfoField: unknown;
+  export function getLanguage(): string;
+
+  export const editorInfoField: import('@codemirror/state').StateField<{ file?: TFile | null }>;
 
   export class Plugin extends Component {
     app: App;
@@ -190,7 +199,7 @@ declare module 'obsidian' {
     saveData(data: unknown): Promise<void>;
     addRibbonIcon(icon: string, title: string, callback: (evt: MouseEvent) => void): HTMLElement;
     addStatusBarItem(): HTMLElement;
-    addCommand(cmd: { id: string; name: string; callback?: () => void; editorCallback?: (editor: Editor, view: MarkdownView) => void }): void;
+    addCommand(cmd: { id: string; name: string; callback?: () => void; editorCallback?: (editor: Editor, ctx: MarkdownView | MarkdownFileInfo) => void }): void;
     registerView(type: string, viewCreator: (leaf: WorkspaceLeaf) => ItemView): void;
     registerEditorExtension(extension: unknown): void;
     addSettingTab(tab: PluginSettingTab): void;
@@ -198,3 +207,21 @@ declare module 'obsidian' {
     register(cb: () => void): void;
   }
 }
+
+declare interface DomElementInfo {
+  cls?: string | string[];
+  text?: string | DocumentFragment;
+  attr?: Record<string, string | number | boolean | null>;
+  title?: string;
+  type?: string;
+  value?: string;
+  placeholder?: string;
+}
+
+declare function createEl<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  o?: DomElementInfo | string,
+  callback?: (el: HTMLElementTagNameMap[K]) => void,
+): HTMLElementTagNameMap[K];
+
+declare function createFragment(callback?: (frag: DocumentFragment) => void): DocumentFragment;
