@@ -12,11 +12,11 @@ const mainJs = path.join(distDir, 'main.js');
 const manifest = JSON.parse(fs.readFileSync(path.join(distDir, 'manifest.json'), 'utf8'));
 const versions = JSON.parse(fs.readFileSync(path.join(distDir, 'versions.json'), 'utf8'));
 
-// 1. Verify Obsidian v0.9.2 store compliance: pure ID, versions.json, zero innerHTML, zero node:*, <= 200 KiB, zero bundled CM6
+// 1. Verify Obsidian v0.9.3 store compliance: pure ID, versions.json, zero innerHTML, zero node:*, <= 200 KiB, zero bundled CM6
 assert.equal(manifest.id, 'sideink');
-assert.equal(manifest.version, '0.9.2');
+assert.equal(manifest.version, '0.9.3');
 assert.equal(manifest.isDesktopOnly, true);
-assert.equal(versions['0.9.2'], '1.5.0');
+assert.equal(versions['0.9.3'], '1.8.7');
 assert.equal(manifest.description.includes('<->'), false, 'Clean prose description required');
 const code = fs.readFileSync(mainJs, 'utf8');
 const bytes = Buffer.byteLength(code, 'utf8');
@@ -94,7 +94,7 @@ try {
       getLeavesOfType: () => [],
       getRightLeaf: () => null,
       getLeaf: () => ({ setViewState: async () => {} }),
-      revealLeaf: () => {},
+      revealLeaf: async () => {},
       openLinkText: async () => {},
       onLayoutReady: (cb) => cb(),
       on: () => ({}),
@@ -164,7 +164,7 @@ try {
   const expectedDocx = path.join(path.dirname(noteAbs), 'paper-v2.reviewed.docx');
   assert.ok(fs.existsSync(expectedDocx), 'Obsidian exportActiveToDocx must create native .reviewed.docx');
 
-  console.log(`[PASS] Sideink Obsidian v0.9.2 smoke test (main.js ${(bytes / 1024).toFixed(1)} KiB, 0 innerHTML, lazy _sideink/ + rename rekey + external CM6 + zh/en + native .docx)`);
+  console.log(`[PASS] Sideink Obsidian v0.9.3 smoke test (main.js ${(bytes / 1024).toFixed(1)} KiB, 0 innerHTML, lazy _sideink/ + rename rekey + external CM6 + zh/en + native .docx)`);
 } finally {
   fs.rmSync(tmpVault, { recursive: true, force: true });
 }

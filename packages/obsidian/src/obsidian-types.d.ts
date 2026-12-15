@@ -124,7 +124,7 @@ declare module 'obsidian' {
     getLeavesOfType(type: string): WorkspaceLeaf[];
     getRightLeaf(split: boolean): WorkspaceLeaf | null;
     getLeaf(newLeaf?: boolean | 'tab' | 'split'): WorkspaceLeaf;
-    revealLeaf(leaf: WorkspaceLeaf): void;
+    revealLeaf(leaf: WorkspaceLeaf): Promise<void>;
     openLinkText(linktext: string, sourcePath: string, newLeaf?: boolean): Promise<void>;
     onLayoutReady(cb: () => void): void;
     updateOptions(): void;
@@ -223,5 +223,15 @@ declare function createEl<K extends keyof HTMLElementTagNameMap>(
   o?: DomElementInfo | string,
   callback?: (el: HTMLElementTagNameMap[K]) => void,
 ): HTMLElementTagNameMap[K];
+
+declare function createDiv(
+  o?: DomElementInfo | string,
+  callback?: (el: HTMLDivElement) => void,
+): HTMLDivElement;
+
+declare function createSpan(
+  o?: DomElementInfo | string,
+  callback?: (el: HTMLSpanElement) => void,
+): HTMLSpanElement;
 
 declare function createFragment(callback?: (frag: DocumentFragment) => void): DocumentFragment;
